@@ -1,0 +1,573 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use lofty::config::WriteOptions;
+use lofty::prelude::*;
+use lofty::probe::Probe;
+use lofty::tag::{Tag, TagType};
+use rayon::prelude::*;
+
+use crate::bms_exporter;
+use crate::fsb5::{self, FsbSampleRef};
+use crate::models::{
+    ChartSlot, ExtractBatchResult, ExtractOptions, ParsedChart, SongEntry, SongExportResult,
+};
+use crate::osu_parser::{self, OsuHeader};
+use crate::unity_bundle::{SerializedFile, UnityBundle, CLASS_TEXT_ASSET};
+
+pub const DEFAULT_GAME_PATH: &str = r"H:\steam\steamapps\common\UNBEATABLE";
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_temp_path(ext: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "unbeatable_bms_rs_{}_{}_{}.{}",
+        std::process::id(),
+        ts,
+        seq,
+        ext
+    ))
+}
+
+pub fn normalize_game_root(input: Option<&str>) -> PathBuf {
+    let raw = input.map(str::trim).filter(|s| !s.is_empty());
+    let p = match raw {
+        Some(s) => PathBuf::from(s),
+        None => PathBuf::from(DEFAULT_GAME_PATH),
+    };
+    if p.file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case("UNBEATABLE_Data"))
+        .unwrap_or(false)
+    {
+        if let Some(parent) = p.parent() {
+            return parent.to_path_buf();
+        }
+    }
+    p
+}
+
+pub fn find_ffmpeg() -> Option<PathBuf> {
+    let c_default = PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe");
+    if c_default.is_file() {
+        return Some(c_default);
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let cand = dir.join("ffmpeg.exe");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local);
+        for sub in [
+            r"MuseDashBmsViewer\ffmpeg\ffmpeg.exe",
+            r"MuseDashBgmTool\ffmpeg\ffmpeg.exe",
+            r"YouTubeTool\ffmpeg\ffmpeg.exe",
+        ] {
+            let cand = base.join(sub);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+pub fn sanitize_file_name(name: &str) -> String {
+    let invalid = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+    let mut s: String = name
+        .chars()
+        .map(|c| {
+            if invalid.contains(&c) || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    s = s.trim().trim_end_matches('.').to_string();
+    if s.is_empty() {
+        s = "untitled".to_string();
+    }
+    let upper = s.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "LPT1" | "LPT2"
+    ) {
+        s.push('_');
+    }
+    if s.chars().count() > 120 {
+        s = s.chars().take(120).collect();
+    }
+    s
+}
+
+fn difficulty_order(diff: &str) -> u32 {
+    match diff.to_ascii_lowercase().as_str() {
+        "beginner" => 0,
+        "easy" => 1,
+        "normal" => 2,
+        "hard" => 3,
+        "unbeatable" => 4,
+        "star" => 5,
+        _ => 10,
+    }
+}
+
+fn scan_assets_file(path: &Path, is_bundle: bool, source_group: &str) -> Vec<(OsuHeader, ChartSlot)> {
+    let mut out = Vec::new();
+    let file_str = path.to_string_lossy().to_string();
+
+    if is_bundle {
+        let Ok(bundle) = UnityBundle::open_assets_only(path) else {
+            return out;
+        };
+        let Some(entry) = bundle.main_assets_entry() else {
+            return out;
+        };
+        let Some(bytes) = bundle.entry_bytes(entry) else {
+            return out;
+        };
+        let Ok(sf) = SerializedFile::parse(bytes) else {
+            return out;
+        };
+        collect_osu_text_assets(&sf, &file_str, source_group, true, &mut out);
+    } else {
+        let Ok(bytes) = fs::read(path) else {
+            return out;
+        };
+        let Ok(sf) = SerializedFile::parse(&bytes) else {
+            return out;
+        };
+        collect_osu_text_assets(&sf, &file_str, source_group, false, &mut out);
+    }
+
+    out
+}
+
+fn collect_osu_text_assets(
+    sf: &SerializedFile<'_>,
+    file_str: &str,
+    source_group: &str,
+    is_bundle: bool,
+    out: &mut Vec<(OsuHeader, ChartSlot)>,
+) {
+    for info in sf.objects_of_class(CLASS_TEXT_ASSET) {
+        let Ok((name, bytes)) = sf.read_text_asset(info) else {
+            continue;
+        };
+        if bytes.len() < 40 {
+            continue;
+        }
+        let head_len = bytes.len().min(256);
+        let head = String::from_utf8_lossy(&bytes[..head_len]);
+        let head_lower = head.to_ascii_lowercase();
+        if !head_lower.contains("osu file format") && !head_lower.contains("[hitobjects]") {
+            continue;
+        }
+
+        let full_text = String::from_utf8_lossy(&bytes).into_owned();
+        let fallback_name = if name.is_empty() {
+            format!("chart_{}", info.path_id)
+        } else {
+            name.clone()
+        };
+        let header = osu_parser::parse_header(&full_text, &fallback_name);
+        let slot_name = if name.is_empty() {
+            header.title.clone()
+        } else {
+            name
+        };
+
+        let slot = ChartSlot {
+            name: slot_name,
+            difficulty: header.version.clone(),
+            source_file: file_str.to_string(),
+            source_group: source_group.to_string(),
+            is_bundle,
+            path_id: info.path_id,
+            raw_osu_text: full_text,
+        };
+        out.push((header, slot));
+    }
+}
+
+/// 게임 폴더 병렬 스캔 (`resources.assets` + `StreamingAssets/DLC/*.dlc` + FSB5 오디오 뱅크)
+pub fn scan_library(game_root: &Path) -> Result<(Vec<SongEntry>, Vec<FsbSampleRef>), String> {
+    if !game_root.is_dir() {
+        return Err(format!(
+            "게임 폴더를 찾을 수 없습니다: {}",
+            game_root.display()
+        ));
+    }
+    let data_dir = game_root.join("UNBEATABLE_Data");
+    if !data_dir.is_dir() {
+        return Err(format!(
+            "UNBEATABLE_Data 폴더가 없습니다: {}",
+            data_dir.display()
+        ));
+    }
+
+    let mut targets: Vec<(PathBuf, bool, String)> = Vec::new();
+
+    let res_assets = data_dir.join("resources.assets");
+    if res_assets.is_file() {
+        targets.push((res_assets, false, "본편".to_string()));
+    }
+
+    let dlc_dir = data_dir.join("StreamingAssets").join("DLC");
+    if dlc_dir.is_dir() {
+        let mut dlcs: Vec<PathBuf> = fs::read_dir(&dlc_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("dlc"))
+                        .unwrap_or(false)
+            })
+            .collect();
+        dlcs.sort();
+        for dlc in dlcs {
+            let group_name = dlc
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("DLC")
+                .to_string();
+            targets.push((dlc, true, format!("DLC: {group_name}")));
+        }
+    }
+
+    // 차트 스캔과 FSB5 뱅크 인덱싱을 병렬 실행
+    let (per_file_charts, audio_samples) = rayon::join(
+        || {
+            targets
+                .par_iter()
+                .map(|(p, is_bun, grp)| scan_assets_file(p, *is_bun, grp))
+                .collect::<Vec<_>>()
+        },
+        || fsb5::index_game_banks(game_root),
+    );
+
+    // 곡별 그룹핑 (Title 기준 대소문자 무시)
+    let mut grouped: HashMap<String, Vec<(OsuHeader, ChartSlot)>> = HashMap::new();
+    for list in per_file_charts {
+        for (header, slot) in list {
+            let group_key = if header.title.trim().is_empty() {
+                slot.name.to_ascii_lowercase()
+            } else {
+                header.title.to_ascii_lowercase()
+            };
+            grouped.entry(group_key).or_default().push((header, slot));
+        }
+    }
+
+    let mut used_ids: HashSet<String> = HashSet::new();
+    let mut songs: Vec<SongEntry> = Vec::with_capacity(grouped.len());
+
+    let mut grouped_vec: Vec<(String, Vec<(OsuHeader, ChartSlot)>)> = grouped.into_iter().collect();
+    grouped_vec.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (_, items) in grouped_vec {
+        let first = &items[0].0;
+        let title = first.title.clone();
+        let artist = first.artist.clone();
+        let audio_key = first.audio_filename.clone();
+
+        let mut slots: Vec<ChartSlot> = items.into_iter().map(|(_, s)| s).collect();
+        slots.sort_by(|a, b| {
+            difficulty_order(&a.difficulty)
+                .cmp(&difficulty_order(&b.difficulty))
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                })
+        });
+
+        let source_group = slots
+            .first()
+            .map(|s| s.source_group.clone())
+            .unwrap_or_else(|| "본편".to_string());
+
+        let difficulties: Vec<String> = slots.iter().map(|s| s.difficulty.clone()).collect();
+        let chart_count = slots.len();
+
+        let matched_audio_name =
+            fsb5::find_matching_sample(&audio_samples, &audio_key, &title).map(|s| s.name.clone());
+        let has_audio = matched_audio_name.is_some();
+
+        let base_id = sanitize_file_name(&title);
+        let mut id = base_id.clone();
+        let mut dup = 2usize;
+        while !used_ids.insert(id.to_ascii_lowercase()) {
+            id = format!("{base_id}_{dup}");
+            dup += 1;
+        }
+
+        songs.push(SongEntry {
+            id,
+            title,
+            artist,
+            audio_key,
+            source_group,
+            chart_count,
+            difficulties,
+            has_audio,
+            matched_audio_name,
+            charts: slots,
+        });
+    }
+
+    songs.sort_by(|a, b| {
+        a.title
+            .to_ascii_lowercase()
+            .cmp(&b.title.to_ascii_lowercase())
+    });
+
+    Ok((songs, audio_samples))
+}
+
+pub fn load_chart(song: &SongEntry, slot: &ChartSlot) -> ParsedChart {
+    osu_parser::parse(&song.id, &slot.difficulty, &slot.raw_osu_text)
+}
+
+fn convert_fsb_with_ffmpeg(
+    ffmpeg: &Path,
+    fsb_path: &Path,
+    output_path: &Path,
+    format: &str,
+) -> Result<(), String> {
+    let mut cmd = Command::new(ffmpeg);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(fsb_path)
+        .arg("-vn");
+
+    match format {
+        "mp3" => {
+            cmd.args(["-c:a", "libmp3lame", "-b:a", "320k"]);
+        }
+        "wav" => {
+            cmd.args(["-c:a", "pcm_s16le"]);
+        }
+        "flac" => {
+            cmd.args(["-c:a", "flac"]);
+        }
+        _ => {
+            cmd.args(["-c:a", "libvorbis", "-q:a", "8"]);
+        }
+    }
+    cmd.arg(output_path);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("FFmpeg 실행 실패: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("FFmpeg 변환 실패 ({format}): {}", stderr.trim()));
+    }
+    Ok(())
+}
+
+fn embed_audio_tags(path: &Path, song: &SongEntry) -> Result<(), String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "wav" {
+        return Ok(());
+    }
+
+    let mut tagged = Probe::open(path)
+        .map_err(|e| format!("태그 열기 실패: {e}"))?
+        .read()
+        .map_err(|e| format!("태그 읽기 실패: {e}"))?;
+
+    let tag_type = match tagged.primary_tag_type() {
+        TagType::Id3v1 => TagType::Id3v2,
+        other => other,
+    };
+    if tagged.primary_tag().is_none() {
+        tagged.insert_tag(Tag::new(tag_type));
+    }
+    if let Some(tag) = tagged.primary_tag_mut() {
+        tag.set_title(song.title.clone());
+        if !song.artist.trim().is_empty() {
+            tag.set_artist(song.artist.clone());
+        }
+        tag.set_album("UNBEATABLE".to_string());
+    }
+
+    tagged
+        .save_to_path(path, WriteOptions::default())
+        .map_err(|e| format!("태그 저장 실패: {e}"))?;
+    Ok(())
+}
+
+fn export_single_song(
+    song: &SongEntry,
+    audio_samples: &[FsbSampleRef],
+    out_root: &Path,
+    options: &ExtractOptions,
+    ffmpeg: Option<&Path>,
+) -> SongExportResult {
+    let mut exported_files = Vec::new();
+    let mut warnings = Vec::new();
+    let mut bms_count = 0usize;
+
+    let (dir, prefix, music_base) = if options.flat_layout {
+        let base = sanitize_file_name(&song.title);
+        (out_root.to_path_buf(), format!("{base}_"), base)
+    } else {
+        (
+            out_root.join(sanitize_file_name(&song.id)),
+            String::new(),
+            "music".to_string(),
+        )
+    };
+
+    if let Err(e) = fs::create_dir_all(&dir) {
+        return SongExportResult {
+            id: song.id.clone(),
+            title: song.title.clone(),
+            output_dir: dir.to_string_lossy().to_string(),
+            exported_files,
+            bms_count: 0,
+            warnings,
+            error: Some(format!("출력 폴더 생성 실패: {e}")),
+        };
+    }
+
+    // 1. 오디오 추출 (FSB5 → FFmpeg 변환)
+    if !options.formats.is_empty() {
+        if let Some(sample) = fsb5::find_matching_sample(audio_samples, &song.audio_key, &song.title)
+        {
+            if let Some(ff) = ffmpeg {
+                match fsb5::extract_single_sample_fsb(sample) {
+                    Ok(fsb_bytes) => {
+                        let temp_fsb = unique_temp_path("fsb");
+                        if let Err(e) = fs::write(&temp_fsb, &fsb_bytes) {
+                            warnings.push(format!("임시 FSB 저장 실패: {e}"));
+                        } else {
+                            for fmt in &options.formats {
+                                let f = fmt.trim().to_ascii_lowercase();
+                                if !matches!(f.as_str(), "ogg" | "mp3" | "wav" | "flac") {
+                                    continue;
+                                }
+                                let out_path = dir.join(format!("{music_base}.{f}"));
+                                match convert_fsb_with_ffmpeg(ff, &temp_fsb, &out_path, &f) {
+                                    Ok(()) => {
+                                        if options.embed_tags {
+                                            let _ = embed_audio_tags(&out_path, song);
+                                        }
+                                        exported_files.push(out_path.to_string_lossy().to_string());
+                                    }
+                                    Err(e) => warnings.push(e),
+                                }
+                            }
+                            let _ = fs::remove_file(&temp_fsb);
+                        }
+                    }
+                    Err(e) => warnings.push(format!("FSB5 샘플 추출 실패: {e}")),
+                }
+            } else {
+                warnings.push("FFmpeg를 찾지 못해 음원 변환을 건너뛰었습니다.".into());
+            }
+        } else {
+            warnings.push(format!(
+                "BGM.bank / Master.bank에서 매칭되는 음원을 찾지 못했습니다 (AudioKey='{}').",
+                song.audio_key
+            ));
+        }
+    }
+
+    // 2. 난이도별 BMS 및 원본 .osu 저장
+    let mut used_names: HashSet<String> = HashSet::new();
+    for slot in &song.charts {
+        let base_diff = sanitize_file_name(&slot.difficulty);
+        let mut stem = format!("{prefix}{base_diff}");
+        let mut dup = 2usize;
+        while !used_names.insert(stem.to_ascii_lowercase()) {
+            stem = format!("{prefix}{base_diff}_{dup}");
+            dup += 1;
+        }
+
+        if options.include_bms {
+            let chart = load_chart(song, slot);
+            let bms = bms_exporter::to_bms(&chart, Some(&song.title));
+            let bms_path = dir.join(format!("{stem}.bms"));
+            match fs::write(&bms_path, bms.as_bytes()) {
+                Ok(()) => {
+                    exported_files.push(bms_path.to_string_lossy().to_string());
+                    bms_count += 1;
+                }
+                Err(e) => warnings.push(format!("BMS 저장 실패 ({}): {e}", slot.difficulty)),
+            }
+        }
+
+        if options.include_raw_osu {
+            let osu_path = dir.join(format!("{stem}.osu"));
+            if fs::write(&osu_path, slot.raw_osu_text.as_bytes()).is_ok() {
+                exported_files.push(osu_path.to_string_lossy().to_string());
+            }
+        }
+    }
+
+    SongExportResult {
+        id: song.id.clone(),
+        title: song.title.clone(),
+        output_dir: dir.to_string_lossy().to_string(),
+        exported_files,
+        bms_count,
+        warnings,
+        error: None,
+    }
+}
+
+pub fn export_batch(
+    songs: &[SongEntry],
+    audio_samples: &[FsbSampleRef],
+    out_root: &Path,
+    options: &ExtractOptions,
+) -> ExtractBatchResult {
+    let started = Instant::now();
+    let ffmpeg = find_ffmpeg();
+
+    let results: Vec<SongExportResult> = songs
+        .par_iter()
+        .map(|song| export_single_song(song, audio_samples, out_root, options, ffmpeg.as_deref()))
+        .collect();
+
+    let succeeded = results.iter().filter(|r| r.error.is_none()).count();
+    let failed = results.len() - succeeded;
+
+    ExtractBatchResult {
+        output_root: out_root.to_string_lossy().to_string(),
+        total_songs: results.len(),
+        succeeded,
+        failed,
+        duration_ms: started.elapsed().as_millis(),
+        results,
+    }
+}

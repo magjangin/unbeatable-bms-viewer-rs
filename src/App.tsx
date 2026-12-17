@@ -1,0 +1,667 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import {
+  CheckCircle2,
+  Copy,
+  Download,
+  FileCode2,
+  FolderOpen,
+  Music,
+  RefreshCw,
+  Save,
+  Search,
+} from "lucide-react";
+import type {
+  ExtractBatchResult,
+  ExtractOptions,
+  IndexResponse,
+  SongDetailResponse,
+} from "./types";
+
+const AUDIO_FORMATS = ["ogg", "mp3", "wav", "flac"] as const;
+
+export default function App() {
+  const [gamePath, setGamePath] = useState("");
+  const [ffmpegPath, setFfmpegPath] = useState<string | null>(null);
+  const [indexData, setIndexData] = useState<IndexResponse | null>(null);
+  const [loadingIndex, setLoadingIndex] = useState(false);
+
+  const [groupFilter, setGroupFilter] = useState<string>("all");
+  const [audioOnly, setAudioOnly] = useState(false);
+  const [query, setQuery] = useState("");
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set());
+
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [detail, setDetail] = useState<SongDetailResponse | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [activeTab, setActiveTab] = useState<"bms" | "osu" | "extract">("bms");
+  const [selectedChartIdx, setSelectedChartIdx] = useState(0);
+
+  // 일괄 추출 설정
+  const [outputDir, setOutputDir] = useState("H:\\UNBEATABLE_Export_RS");
+  const [formats, setFormats] = useState<string[]>(["ogg"]);
+  const [includeBms, setIncludeBms] = useState(true);
+  const [includeRawOsu, setIncludeRawOsu] = useState(false);
+  const [embedTags, setEmbedTags] = useState(true);
+  const [flatLayout, setFlatLayout] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [lastExport, setLastExport] = useState<ExtractBatchResult | null>(null);
+
+  const [statusNote, setStatusNote] = useState("준비됨");
+
+  const runIndex = useCallback(
+    async (overridePath?: string) => {
+      setLoadingIndex(true);
+      setStatusNote("UNBEATABLE 에셋(resources.assets + DLC + FSB5 뱅크) 병렬 스캔 중...");
+      try {
+        const res = await invoke<IndexResponse>("load_library", {
+          path: (overridePath ?? gamePath) || null,
+        });
+        setIndexData(res);
+        setCheckedIds(new Set());
+        setStatusNote(
+          `스캔 완료: ${res.totalSongs}곡 / ${res.totalCharts}개 차트 (본편 ${res.baseSongs}, DLC ${res.dlcSongs}, FSB5 샘플 ${res.audioSampleCount}개) — ${res.durationMs} ms`
+        );
+        if (res.songs.length > 0) {
+          setSelectedId(res.songs[0].id);
+        } else {
+          setSelectedId(null);
+          setDetail(null);
+        }
+      } catch (e) {
+        setStatusNote(`스캔 실패: ${String(e)}`);
+      } finally {
+        setLoadingIndex(false);
+      }
+    },
+    [gamePath]
+  );
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const [defPath, ff] = await invoke<[string, string | null]>("get_default_paths");
+        setGamePath(defPath);
+        setFfmpegPath(ff);
+        await runIndex(defPath);
+      } catch (e) {
+        setStatusNote(`초기화 실패: ${String(e)}`);
+      }
+    })();
+  }, []);
+
+  useEffect(() => {
+    if (!selectedId) {
+      setDetail(null);
+      return;
+    }
+    let cancelled = false;
+    setLoadingDetail(true);
+    void (async () => {
+      try {
+        const res = await invoke<SongDetailResponse>("load_song_detail", {
+          id: selectedId,
+        });
+        if (!cancelled) {
+          setDetail(res);
+          setSelectedChartIdx(0);
+        }
+      } catch (e) {
+        if (!cancelled) setStatusNote(`곡 로드 실패: ${String(e)}`);
+      } finally {
+        if (!cancelled) setLoadingDetail(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedId]);
+
+  const filteredSongs = useMemo(() => {
+    if (!indexData) return [];
+    const tokens = query
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    return indexData.songs.filter((s) => {
+      if (groupFilter !== "all" && s.sourceGroup !== groupFilter) return false;
+      if (audioOnly && !s.hasAudio) return false;
+      if (tokens.length === 0) return true;
+      const blob = [
+        s.title,
+        s.artist,
+        s.audioKey,
+        s.sourceGroup,
+        s.matchedAudioName ?? "",
+        s.difficulties.join(" "),
+      ]
+        .join(" ")
+        .toLowerCase();
+      return tokens.every((t) => blob.includes(t));
+    });
+  }, [indexData, groupFilter, audioOnly, query]);
+
+  const currentChart = detail?.charts[selectedChartIdx] ?? null;
+
+  const browseGameFolder = async () => {
+    const picked = await open({
+      directory: true,
+      multiple: false,
+      title: "UNBEATABLE 게임 폴더 선택",
+    });
+    if (typeof picked === "string") {
+      setGamePath(picked);
+      await runIndex(picked);
+    }
+  };
+
+  const browseOutputFolder = async () => {
+    const picked = await open({
+      directory: true,
+      multiple: false,
+      title: "추출 대상 폴더 선택",
+    });
+    if (typeof picked === "string") {
+      setOutputDir(picked);
+    }
+  };
+
+  const toggleCheck = (id: string) => {
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const selectAllFiltered = () => {
+    setCheckedIds(new Set(filteredSongs.map((s) => s.id)));
+  };
+
+  const clearChecked = () => {
+    setCheckedIds(new Set());
+  };
+
+  const toggleFormat = (fmt: string) => {
+    setFormats((prev) =>
+      prev.includes(fmt) ? prev.filter((x) => x !== fmt) : [...prev, fmt]
+    );
+  };
+
+  const copyBms = async () => {
+    if (!currentChart) return;
+    const text = activeTab === "osu" ? currentChart.rawOsuText : currentChart.bmsText;
+    try {
+      await navigator.clipboard.writeText(text);
+      setStatusNote(
+        activeTab === "osu"
+          ? "원본 .osu 텍스트를 클립보드에 복사했습니다."
+          : "BMS 텍스트를 클립보드에 복사했습니다."
+      );
+    } catch (e) {
+      setStatusNote(`클립보드 복사 실패: ${String(e)}`);
+    }
+  };
+
+  const saveCurrentChart = async () => {
+    if (!detail || !currentChart) return;
+    const isOsu = activeTab === "osu";
+    const ext = isOsu ? "osu" : "bms";
+    const picked = await save({
+      title: isOsu ? "원본 .osu 저장" : "BMS 파일 저장",
+      defaultPath: `${detail.id}_${currentChart.difficulty}.${ext}`,
+      filters: [{ name: isOsu ? "osu Beatmap" : "BMS Chart", extensions: [ext] }],
+    });
+    if (!picked) return;
+    try {
+      const content = isOsu ? currentChart.rawOsuText : currentChart.bmsText;
+      const bytes = await invoke<number>("save_text_file", { path: picked, content });
+      setStatusNote(`저장 완료: ${picked} (${bytes.toLocaleString()} bytes)`);
+    } catch (e) {
+      setStatusNote(`파일 저장 실패: ${String(e)}`);
+    }
+  };
+
+  const runExport = async (ids: string[]) => {
+    if (ids.length === 0) {
+      setStatusNote("추출할 곡을 먼저 선택해 주세요.");
+      return;
+    }
+    setExporting(true);
+    setActiveTab("extract");
+    setStatusNote(`${ids.length}곡 병렬 추출 중...`);
+    try {
+      const options: ExtractOptions = {
+        formats,
+        includeBms,
+        includeRawOsu,
+        includeCover: false,
+        embedTags,
+        flatLayout,
+      };
+      const res = await invoke<ExtractBatchResult>("export_songs", {
+        ids,
+        outputDir,
+        options,
+      });
+      setLastExport(res);
+      setStatusNote(
+        `추출 완료: 성공 ${res.succeeded} / 실패 ${res.failed} (${res.durationMs} ms) → ${res.outputRoot}`
+      );
+    } catch (e) {
+      setStatusNote(`추출 실패: ${String(e)}`);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const openExportFolder = async (path: string) => {
+    try {
+      await invoke("open_folder", { path });
+    } catch (e) {
+      setStatusNote(`폴더 열기 실패: ${String(e)}`);
+    }
+  };
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="brand">
+          <Music size={18} color="#fb7185" />
+          <span className="brand-title">UNBEATABLE BMS Viewer RS</span>
+          <span className="brand-pill">Tauri v2 · Rust</span>
+        </div>
+
+        <div className="path-bar">
+          <input
+            className="text-input"
+            value={gamePath}
+            onChange={(e) => setGamePath(e.target.value)}
+            placeholder="H:\steam\steamapps\common\UNBEATABLE"
+          />
+          <button className="btn" onClick={browseGameFolder} disabled={loadingIndex}>
+            <FolderOpen size={14} /> 폴더
+          </button>
+          <button
+            className="btn btn-primary"
+            onClick={() => void runIndex()}
+            disabled={loadingIndex}
+          >
+            <RefreshCw size={14} /> {loadingIndex ? "스캔 중..." : "스캔"}
+          </button>
+        </div>
+      </header>
+
+      <div className="workspace">
+        <aside className="left-pane">
+          <div className="left-controls">
+            <div className="search-row">
+              <div className="search-box">
+                <Search size={14} className="search-icon" />
+                <input
+                  className="text-input"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="곡명 · 아티스트 · 오디오 키 · 난이도 검색..."
+                />
+              </div>
+            </div>
+
+            <div className="filter-row">
+              <div className="pill-group">
+                <button
+                  className={`chip ${groupFilter === "all" ? "active" : ""}`}
+                  onClick={() => setGroupFilter("all")}
+                >
+                  전체 ({indexData?.totalSongs ?? 0})
+                </button>
+                {(indexData?.sourceGroups ?? []).map((grp) => (
+                  <button
+                    key={grp}
+                    className={`chip ${groupFilter === grp ? "active" : ""}`}
+                    onClick={() => setGroupFilter(grp)}
+                  >
+                    {grp}
+                  </button>
+                ))}
+              </div>
+              <label className="checkbox-label" style={{ fontSize: 11, color: "var(--muted)" }}>
+                <input
+                  type="checkbox"
+                  checked={audioOnly}
+                  onChange={(e) => setAudioOnly(e.target.checked)}
+                />
+                음원 매칭만
+              </label>
+            </div>
+          </div>
+
+          <div className="batch-bar">
+            <span>
+              표시 {filteredSongs.length}곡 · 선택 {checkedIds.size}곡
+            </span>
+            <div className="batch-actions">
+              <button className="link-btn" onClick={selectAllFiltered}>
+                전체 선택
+              </button>
+              <button className="link-btn" onClick={clearChecked}>
+                해제
+              </button>
+              <button
+                className="btn btn-sky"
+                style={{ padding: "3px 8px", fontSize: 11 }}
+                disabled={checkedIds.size === 0 || exporting}
+                onClick={() => void runExport(Array.from(checkedIds))}
+              >
+                <Download size={12} /> 선택 추출 ({checkedIds.size})
+              </button>
+            </div>
+          </div>
+
+          <div className="song-list">
+            {filteredSongs.map((song) => {
+              const isSelected = song.id === selectedId;
+              const isChecked = checkedIds.has(song.id);
+              return (
+                <div
+                  key={song.id}
+                  className={`song-row ${isSelected ? "selected" : ""}`}
+                  onClick={() => setSelectedId(song.id)}
+                >
+                  <input
+                    type="checkbox"
+                    className="song-check"
+                    checked={isChecked}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={() => toggleCheck(song.id)}
+                  />
+                  <div className="song-meta">
+                    <div className="song-title">{song.title}</div>
+                    <div className="song-sub">
+                      {song.artist || "(아티스트 미표기)"}
+                      {song.audioKey ? ` · ${song.audioKey}` : ""}
+                    </div>
+                  </div>
+                  <div className="song-badges">
+                    {song.sourceGroup !== "본편" && (
+                      <span className="badge badge-dlc">DLC</span>
+                    )}
+                    {song.hasAudio && <span className="badge badge-audio">BGM</span>}
+                    <span className="badge badge-count">{song.chartCount}</span>
+                  </div>
+                </div>
+              );
+            })}
+            {filteredSongs.length === 0 && (
+              <div className="empty-state">표시할 곡이 없습니다.</div>
+            )}
+          </div>
+        </aside>
+
+        <main className="right-pane">
+          {detail ? (
+            <>
+              <div className="detail-header">
+                <div>
+                  <div className="detail-title">{detail.title}</div>
+                  <div className="detail-sub">
+                    {detail.artist || "Unknown Artist"} · AudioKey:{" "}
+                    <code>{detail.audioKey || "-"}</code>
+                    {detail.matchedAudioName
+                      ? ` · FSB5: ${detail.matchedAudioName}`
+                      : " · FSB5 미매칭"}
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    className="btn btn-sky"
+                    disabled={exporting}
+                    onClick={() => void runExport([detail.id])}
+                  >
+                    <Download size={14} /> 현재 곡 추출
+                  </button>
+                </div>
+              </div>
+
+              <div className="tab-bar">
+                <div className="tabs">
+                  <button
+                    className={`tab-btn ${activeTab === "bms" ? "active" : ""}`}
+                    onClick={() => setActiveTab("bms")}
+                  >
+                    BMS 뷰어
+                  </button>
+                  <button
+                    className={`tab-btn ${activeTab === "osu" ? "active" : ""}`}
+                    onClick={() => setActiveTab("osu")}
+                  >
+                    원본 .osu
+                  </button>
+                  <button
+                    className={`tab-btn ${activeTab === "extract" ? "active" : ""}`}
+                    onClick={() => setActiveTab("extract")}
+                  >
+                    일괄 추출 · 결과
+                  </button>
+                </div>
+
+                {activeTab !== "extract" && currentChart && (
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button className="btn" onClick={copyBms}>
+                      <Copy size={13} /> 복사
+                    </button>
+                    <button className="btn btn-primary" onClick={saveCurrentChart}>
+                      <Save size={13} /> {activeTab === "osu" ? ".osu 저장" : ".bms 저장"}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {activeTab !== "extract" ? (
+                <>
+                  <div className="diff-bar">
+                    <div className="diff-pills">
+                      {detail.charts.map((c, i) => (
+                        <button
+                          key={`${c.name}-${i}`}
+                          className={`diff-pill ${i === selectedChartIdx ? "active" : ""}`}
+                          onClick={() => setSelectedChartIdx(i)}
+                        >
+                          [{c.difficulty}] {c.name}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {currentChart && (
+                    <>
+                      <div className="stats-row">
+                        <span className="stat-item">
+                          BPM <strong>{currentChart.initialBpm.toFixed(2)}</strong>
+                          {currentChart.bpmChangeCount > 0 &&
+                            ` (변속 ${currentChart.bpmChangeCount}회)`}
+                        </span>
+                        <span className="stat-item">
+                          노트 <strong>{currentChart.noteCount}</strong> (탭{" "}
+                          {currentChart.tapCount} / 롱 {currentChart.holdCount} / 플립{" "}
+                          {currentChart.flipCount})
+                        </span>
+                        <span className="stat-item">
+                          길이 <strong>{currentChart.durationSec.toFixed(1)}초</strong>
+                        </span>
+                        <span className="stat-item">
+                          소스 <strong>{currentChart.sourceGroup}</strong>
+                        </span>
+                      </div>
+                      <pre className="code-viewer">
+                        {loadingDetail
+                          ? "불러오는 중..."
+                          : activeTab === "osu"
+                            ? currentChart.rawOsuText
+                            : currentChart.bmsText}
+                      </pre>
+                    </>
+                  )}
+                </>
+              ) : (
+                <div className="extract-pane">
+                  <div className="card">
+                    <div className="card-title">추출 옵션</div>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <input
+                        className="text-input"
+                        value={outputDir}
+                        onChange={(e) => setOutputDir(e.target.value)}
+                      />
+                      <button className="btn" onClick={browseOutputFolder}>
+                        <FolderOpen size={14} /> 출력 폴더
+                      </button>
+                      <button
+                        className="btn"
+                        onClick={() => void openExportFolder(outputDir)}
+                      >
+                        열기
+                      </button>
+                    </div>
+
+                    <div className="option-grid">
+                      <span style={{ color: "var(--muted)", fontSize: 12 }}>음원 포맷:</span>
+                      {AUDIO_FORMATS.map((fmt) => (
+                        <label key={fmt} className="checkbox-label">
+                          <input
+                            type="checkbox"
+                            checked={formats.includes(fmt)}
+                            onChange={() => toggleFormat(fmt)}
+                          />
+                          {fmt.toUpperCase()}
+                        </label>
+                      ))}
+                    </div>
+
+                    <div className="option-grid">
+                      <label className="checkbox-label">
+                        <input
+                          type="checkbox"
+                          checked={includeBms}
+                          onChange={(e) => setIncludeBms(e.target.checked)}
+                        />
+                        전 난이도 .bms 포함
+                      </label>
+                      <label className="checkbox-label">
+                        <input
+                          type="checkbox"
+                          checked={includeRawOsu}
+                          onChange={(e) => setIncludeRawOsu(e.target.checked)}
+                        />
+                        원본 .osu 포함
+                      </label>
+                      <label className="checkbox-label">
+                        <input
+                          type="checkbox"
+                          checked={embedTags}
+                          onChange={(e) => setEmbedTags(e.target.checked)}
+                        />
+                        음원 메타데이터 태그 삽입
+                      </label>
+                      <label className="checkbox-label">
+                        <input
+                          type="checkbox"
+                          checked={flatLayout}
+                          onChange={(e) => setFlatLayout(e.target.checked)}
+                        />
+                        단일 폴더(Flat) 저장
+                      </label>
+                    </div>
+
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <button
+                        className="btn btn-primary"
+                        disabled={exporting || checkedIds.size === 0}
+                        onClick={() => void runExport(Array.from(checkedIds))}
+                      >
+                        <Download size={14} /> 선택 {checkedIds.size}곡 일괄 추출
+                      </button>
+                      <button
+                        className="btn btn-sky"
+                        disabled={exporting}
+                        onClick={() => void runExport([detail.id])}
+                      >
+                        <FileCode2 size={14} /> 현재 곡만 추출
+                      </button>
+                    </div>
+                  </div>
+
+                  {lastExport && (
+                    <div className="card">
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                        }}
+                      >
+                        <div className="card-title">
+                          <CheckCircle2
+                            size={14}
+                            style={{ verticalAlign: "middle", marginRight: 6 }}
+                            color="#34d399"
+                          />
+                          최근 추출 결과 — 성공 {lastExport.succeeded} / 실패{" "}
+                          {lastExport.failed} ({lastExport.durationMs} ms)
+                        </div>
+                        <button
+                          className="btn"
+                          onClick={() => void openExportFolder(lastExport.outputRoot)}
+                        >
+                          <FolderOpen size={13} /> 결과 폴더 열기
+                        </button>
+                      </div>
+
+                      <div className="result-list">
+                        {lastExport.results.map((r) => (
+                          <div key={r.id} className="result-item">
+                            <div>
+                              <div style={{ fontWeight: 600 }}>{r.title}</div>
+                              <div style={{ fontSize: 11, color: "var(--muted)" }}>
+                                파일 {r.exportedFiles.length}개 (BMS {r.bmsCount}개) ·{" "}
+                                {r.outputDir}
+                              </div>
+                              {r.warnings.map((w, idx) => (
+                                <div key={idx} className="result-warn">
+                                  ⚠ {w}
+                                </div>
+                              ))}
+                              {r.error && <div className="result-err">✖ {r.error}</div>}
+                            </div>
+                            <button
+                              className="btn"
+                              onClick={() => void openExportFolder(r.outputDir)}
+                            >
+                              열기
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="empty-state">왼쪽 목록에서 곡을 선택하세요.</div>
+          )}
+        </main>
+      </div>
+
+      <footer className="statusbar">
+        <span>{statusNote}</span>
+        <span>
+          FFmpeg: {ffmpegPath ? ffmpegPath : "미발견 (음원 변환 비활성)"}
+        </span>
+      </footer>
+    </div>
+  );
+}
