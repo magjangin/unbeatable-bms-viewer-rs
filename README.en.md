@@ -13,7 +13,7 @@ It is a port of `unbeatable-bms-viewer` (built with C#/.NET 10 + Avalonia) to **
 - Reads `osu file format v14` beatmaps and identifies the note types (`Default`, `Dodge`, `Setpiece`, `Hold`, `Double`, `Spam`, `Brawl`).
 - Converts beatmaps back to `.bms` in the `#BMSEDITER_PROFILE unbeatable` format.
 - Supports a main game/DLC group filter, showing only songs with matched audio, multi-keyword search, per-difficulty BMS preview, copy and save, and viewing the original `.osu`.
-- Extracts the checked songs or the current song. You can choose the audio format (`ogg` / `mp3` / `wav` / `flac`) and what to include: 전 난이도 `.bms` (`.bms` for all difficulties), 원본 `.osu` (original `.osu`), 음원 메타데이터 태그 (audio metadata tags), and 단일 폴더(Flat) 저장 (save into a single flat folder).
+- Extracts the checked songs or the current song. You can choose the audio format (`ogg` / `mp3` / `wav` / `flac`) and what to include: `전 난이도 .bms` (`.bms` for all difficulties), `원본 .osu` (original `.osu`), `음원 메타데이터 태그` (audio metadata tags), and `단일 폴더(Flat) 저장` (save into a single flat folder).
 
 ## BMS Conversion Format
 - `#BMSEDITER_PROFILE unbeatable`

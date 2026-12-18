@@ -13,7 +13,7 @@ C#/.NET 10 + Avalonia で作られた `unbeatable-bms-viewer` を **Tauri v2 + R
 - `osu file format v14` ビートマップを読み込み、ノーツの種類（`Default`、`Dodge`、`Setpiece`、`Hold`、`Double`、`Spam`、`Brawl`）を判別します。
 - ビートマップを `#BMSEDITER_PROFILE unbeatable` 仕様の `.bms` に戻します。
 - 本編/DLC のグループフィルター、音源がマッチした楽曲のみの表示、複数キーワードでの検索、難易度別の BMS プレビュー・コピー・保存、元の `.osu` の表示に対応しています。
-- チェックした楽曲または現在の楽曲を抽出します。音源形式（`ogg` / `mp3` / `wav` / `flac`）と含める項目（전 난이도 `.bms`（全難易度の `.bms`）、원본 `.osu`（元の `.osu`）、음원 메타데이터 태그（音源メタデータタグ）、단일 폴더(Flat) 저장（単一フォルダ（Flat）に保存））を選べます。
+- チェックした楽曲または現在の楽曲を抽出します。音源形式（`ogg` / `mp3` / `wav` / `flac`）と含める項目（`전 난이도 .bms`（全難易度の `.bms`）、`원본 .osu`（元の `.osu`）、`음원 메타데이터 태그`（音源メタデータタグ）、`단일 폴더(Flat) 저장`（単一フォルダ（Flat）に保存））を選べます。
 
 ## BMS 変換仕様
 - `#BMSEDITER_PROFILE unbeatable`
