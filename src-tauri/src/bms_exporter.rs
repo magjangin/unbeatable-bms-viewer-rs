@@ -213,19 +213,31 @@ fn resolve_line(events: &[GridEvent]) -> (usize, Vec<(usize, &str)>, usize) {
         evs.push(e);
     }
 
-    // 1) 192 → 384 → 768 중 모든 이벤트가 서로 다른 칸에 들어가는 가장 거친 해상도
-    for &res in &GRID_RESOLUTIONS {
-        let ticks: Vec<usize> = evs.iter().map(|e| tick_at(e.pos, res)).collect();
-        let mut seen = vec![false; res];
-        if ticks
-            .iter()
-            .all(|&t| !std::mem::replace(&mut seen[t], true))
-        {
-            let slots = ticks
-                .into_iter()
-                .zip(evs.iter().map(|e| e.code.as_str()))
-                .collect();
-            return (res, slots, 0);
+    // 1) 192 → 384 → 768 중 모든 이벤트가 서로 다른 칸에 들어가는 해상도.
+    //    모든 위치를 정확히 나타내는(반올림 오차 없는) 해상도를 먼저 고르고, 없으면 가장 거친 것.
+    let exact = |res: usize| {
+        evs.iter().all(|e| {
+            let x = e.pos * res as f64;
+            (x - x.round()).abs() < 1e-4
+        })
+    };
+    for exact_only in [true, false] {
+        for &res in &GRID_RESOLUTIONS {
+            if exact_only && !exact(res) {
+                continue;
+            }
+            let ticks: Vec<usize> = evs.iter().map(|e| tick_at(e.pos, res)).collect();
+            let mut seen = vec![false; res];
+            if ticks
+                .iter()
+                .all(|&t| !std::mem::replace(&mut seen[t], true))
+            {
+                let slots = ticks
+                    .into_iter()
+                    .zip(evs.iter().map(|e| e.code.as_str()))
+                    .collect();
+                return (res, slots, 0);
+            }
         }
     }
 
@@ -589,5 +601,20 @@ Version:Hard
         );
         let table = BpmTable::build([150.0, 150.000_000_1, 150.001]);
         assert_eq!(table.defs.len(), 2);
+    }
+
+    #[test]
+    fn grid_prefers_a_resolution_that_keeps_positions_exact() {
+        // 1/128 마디 간격은 192 분할에서는 반올림되지만 서로 다른 칸에 들어간다.
+        // 이런 경우에도 오차 없는 384 분할을 골라야 한다.
+        let mut grid = EventGrid::default();
+        for i in 0..3 {
+            grid.place(i as f64 / 128.0, "11", "01", SlotKind::Tap);
+        }
+        let mut out = String::new();
+        assert_eq!(grid.render(&mut out), 0);
+        let line = out.trim_end();
+        assert!(line.starts_with("#00011:010101"), "{line}");
+        assert_eq!(line.len() - "#00011:".len(), 128 * 2, "{line}");
     }
 }
