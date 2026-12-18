@@ -17,7 +17,7 @@
 - **Rust 백엔드 (`src-tauri/src/`):**
   - `unity_bundle.rs`: `UnityFS` 스트리밍 로더(`open_assets_only`) 및 Unity 6 `SerializedFile` v22 파서 + `read_text_asset_direct` 바이너리 리더
   - `osu_parser.rs`: `osu file format v14` 헤더/타이밍/히트오브젝트 파서 (`lane 5` Flip/Center 토글, `Default`/`Dodge`/`Setpiece`/`Hold`/`Double`/`Spam`/`Brawl` 판별)
-  - `bms_exporter.rs`: `#BMSEDITER_PROFILE unbeatable` 역변환기 (`16/11/12` 우측 Top/Mid/Low, `13/14/15` 좌측 Top/Mid/Low, `18` Flip/Center, `08` 변속, 192틱 GCD 축약)
+  - `bms_exporter.rs`: `#BMSEDITER_PROFILE unbeatable` 역변환기 (`16/11/12` 우측 Top/Mid/Low, `13/14/15` 좌측 Top/Mid/Low, `18` Flip/Center, `08` 변속, 192틱 GCD 축약; 첫 타이밍 포인트 기준 `#BMSEDITER_OFFSET`, 겹친 칸은 덮어쓰지 않고 384/768 세분화로 보존 — README "BMS 출력 규칙" 참고)
   - `fsb5.rs`: `.bank` 파일에서 `FSB5` 메타데이터만 인덱싱하고 단일 샘플 독립 `.fsb`로 재조립 (`data_offset` 비트 6..34 클리어)
   - `scanner.rs`: `rayon` 병렬 스캔/일괄 추출, FFmpeg(`ogg`/`mp3`/`wav`/`flac`) 변환 및 `lofty` 태그 삽입
   - `lib.rs`: Tauri IPC 커맨드 (`get_default_paths`, `load_library`, `load_song_detail`, `export_songs`, `save_text_file`, `open_folder`) 및 단위/실측 테스트
