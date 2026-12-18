@@ -1,0 +1,51 @@
+[한국어](README.md) · [English](README.en.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md)
+
+> This is a translation of the Korean README.
+
+# unbeatable-bms-viewer-rs
+
+A standalone viewer for **UNBEATABLE** that extracts BMS and BGM.
+It is a port of `unbeatable-bms-viewer` (built with C#/.NET 10 + Avalonia) to **Tauri v2 + Rust + React**.
+
+## Features
+- Finds the official beatmaps in the main game's `UNBEATABLE_Data\resources.assets` and the DLC bundles `UNBEATABLE_Data\StreamingAssets\DLC\*.dlc`. It also reads Unity 6 assets that have no TypeTree directly.
+- Reads the FSB5 sample lists from `UNBEATABLE_Data\StreamingAssets\BGM.bank` / `Master.bank` (FMOD), repacks the sample that matches each song into a standalone `.fsb`, and converts it with FFmpeg.
+- Reads `osu file format v14` beatmaps and identifies the note types (`Default`, `Dodge`, `Setpiece`, `Hold`, `Double`, `Spam`, `Brawl`).
+- Converts beatmaps back to `.bms` in the `#BMSEDITER_PROFILE unbeatable` format.
+- Supports a main game/DLC group filter, showing only songs with matched audio, multi-keyword search, per-difficulty BMS preview, copy and save, and viewing the original `.osu`.
+- Extracts the checked songs or the current song. You can choose the audio format (`ogg` / `mp3` / `wav` / `flac`) and what to include: 전 난이도 `.bms` (`.bms` for all difficulties), 원본 `.osu` (original `.osu`), 음원 메타데이터 태그 (audio metadata tags), and 단일 폴더(Flat) 저장 (save into a single flat folder).
+
+## BMS Conversion Format
+- `#BMSEDITER_PROFILE unbeatable`
+- Channels: right Top / Mid / Low `16` / `11` / `12`, left Top / Mid / Low `13` / `14` / `15`, Flip / Center `18`
+- BPM changes on channel `08`
+- Notes are placed at 192 ticks per measure, then reduced by the greatest common divisor.
+
+## Tech Stack
+- Tauri 2 (`tauri-plugin-dialog`)
+- Rust: `rayon`, `lz4_flex`, `lzma-rs`, `lofty`
+- React 19 + TypeScript + Vite
+
+UnityFS bundles, Unity 6 SerializedFile and FMOD FSB5 are read directly in Rust code, with no external tools.
+
+## Requirements
+- Windows
+- Node.js and npm
+- Rust toolchain (`cargo`) and a Tauri v2 build environment
+- FFmpeg: used for audio conversion. The app looks for `C:\ffmpeg\bin\ffmpeg.exe` or an `ffmpeg.exe` on `PATH`.
+- Game installation folder: the app checks the default paths first; if it finds none, pick the folder in the app.
+
+## Build & Run
+```powershell
+npm install
+npx tauri dev                 # Run in development mode
+npx tauri build --no-bundle   # Build a single Release executable
+```
+The executable is created at `src-tauri\target\release\unbeatable-bms-viewer-rs.exe`.
+
+## Tests
+```powershell
+cd src-tauri
+cargo test --release -- --nocapture
+```
+If the game folder is not found, the tests against the real game folder are skipped.
