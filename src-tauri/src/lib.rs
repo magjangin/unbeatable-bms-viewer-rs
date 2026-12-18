@@ -102,7 +102,7 @@ async fn load_song_detail(
 
         for slot in &song.charts {
             let parsed = scanner::load_chart(&song, slot);
-            let bms_text = bms_exporter::to_bms(&parsed, Some(&song.title));
+            let bms = bms_exporter::to_bms_report(&parsed, Some(&song.title));
             charts.push(ChartViewItem {
                 name: slot.name.clone(),
                 difficulty: slot.difficulty.clone(),
@@ -116,8 +116,9 @@ async fn load_song_detail(
                 hold_count: parsed.hold_count(),
                 flip_count: parsed.flip_count(),
                 bpm_change_count: parsed.bpm_events.len().saturating_sub(1),
-                bms_text,
+                bms_text: bms.text,
                 raw_osu_text: parsed.raw_preview_text,
+                bms_warnings: bms.warnings,
             });
         }
 

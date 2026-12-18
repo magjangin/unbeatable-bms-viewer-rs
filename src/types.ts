@@ -37,6 +37,8 @@ export interface ChartViewItem {
   bpmChangeCount: number;
   bmsText: string;
   rawOsuText: string;
+  /** BMS 변환 중 생긴 경고 (겹친 이벤트 병합, BPM 테이블 초과, 동기 불일치) */
+  bmsWarnings: string[];
 }
 
 export interface SongDetailResponse {
