@@ -46,6 +46,7 @@ export default function App() {
   const [embedTags, setEmbedTags] = useState(true);
   const [flatLayout, setFlatLayout] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [savingFile, setSavingFile] = useState(false);
   const [lastExport, setLastExport] = useState<ExtractBatchResult | null>(null);
 
   const [statusNote, setStatusNote] = useState("준비됨");
@@ -207,21 +208,24 @@ export default function App() {
   };
 
   const saveCurrentChart = async () => {
-    if (!detail || !currentChart) return;
+    if (!detail || !currentChart || savingFile) return;
     const isOsu = activeTab === "osu";
     const ext = isOsu ? "osu" : "bms";
-    const picked = await save({
-      title: isOsu ? "원본 .osu 저장" : "BMS 파일 저장",
-      defaultPath: `${detail.id}_${currentChart.difficulty}.${ext}`,
-      filters: [{ name: isOsu ? "osu Beatmap" : "BMS Chart", extensions: [ext] }],
-    });
-    if (!picked) return;
+    setSavingFile(true);
     try {
+      const picked = await save({
+        title: isOsu ? "원본 .osu 저장" : "BMS 파일 저장",
+        defaultPath: `${detail.id}_${currentChart.difficulty}.${ext}`,
+        filters: [{ name: isOsu ? "osu Beatmap" : "BMS Chart", extensions: [ext] }],
+      });
+      if (!picked) return;
       const content = isOsu ? currentChart.rawOsuText : currentChart.bmsText;
       const bytes = await invoke<number>("save_text_file", { path: picked, content });
       setStatusNote(`저장 완료: ${picked} (${bytes.toLocaleString()} bytes)`);
     } catch (e) {
       setStatusNote(`파일 저장 실패: ${String(e)}`);
+    } finally {
+      setSavingFile(false);
     }
   };
 
@@ -453,7 +457,11 @@ export default function App() {
                     <button className="btn" onClick={copyBms}>
                       <Copy size={13} /> 복사
                     </button>
-                    <button className="btn btn-primary" onClick={saveCurrentChart}>
+                    <button
+                      className="btn btn-primary"
+                      onClick={saveCurrentChart}
+                      disabled={exporting || savingFile}
+                    >
                       <Save size={13} /> {activeTab === "osu" ? ".osu 저장" : ".bms 저장"}
                     </button>
                   </div>
@@ -471,6 +479,7 @@ export default function App() {
                           onClick={() => setSelectedChartIdx(i)}
                         >
                           [{c.difficulty}] {c.name}
+                          {c.bmsWarnings.length > 0 ? " · 경고" : ""}
                         </button>
                       ))}
                     </div>
@@ -496,6 +505,9 @@ export default function App() {
                           소스 <strong>{currentChart.sourceGroup}</strong>
                         </span>
                       </div>
+                      {activeTab === "bms" && currentChart.bmsWarnings.length > 0 && (
+                        <div className="notice-box">{currentChart.bmsWarnings.join("\n")}</div>
+                      )}
                       <pre className="code-viewer">
                         {loadingDetail
                           ? "불러오는 중..."
