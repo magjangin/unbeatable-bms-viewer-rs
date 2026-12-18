@@ -115,6 +115,8 @@ pub struct ChartViewItem {
     pub bpm_change_count: usize,
     pub bms_text: String,
     pub raw_osu_text: String,
+    /// BMS 출력 경고 (충돌 병합 · BPM 초과 · 동기 불일치)
+    pub bms_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
