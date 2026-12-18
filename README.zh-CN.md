@@ -13,7 +13,7 @@
 - 读取 `osu file format v14` 谱面，区分音符类型（`Default`、`Dodge`、`Setpiece`、`Hold`、`Double`、`Spam`、`Brawl`）。
 - 将谱面还原为 `#BMSEDITER_PROFILE unbeatable` 规格的 `.bms`。
 - 支持本篇/DLC 分组筛选、仅显示已匹配音频的曲目、多关键词搜索、按难度预览·复制·保存 BMS，以及查看原始 `.osu`。
-- 可导出勾选的曲目或当前曲目。可选择音频格式（`ogg` / `mp3` / `wav` / `flac`）和包含项（전 난이도 `.bms`（全难度）、원본 `.osu`（原始）、음원 메타데이터 태그（音频元数据标签）、단일 폴더(Flat) 저장（保存到单一文件夹，平铺））。
+- 可导出勾选的曲目或当前曲目。可选择音频格式（`ogg` / `mp3` / `wav` / `flac`）和包含项（`전 난이도 .bms`（全难度 `.bms`）、`원본 .osu`（原始 `.osu`）、`음원 메타데이터 태그`（音频元数据标签）、`단일 폴더(Flat) 저장`（保存到单一文件夹，平铺））。
 
 ## BMS 转换规格
 - `#BMSEDITER_PROFILE unbeatable`
