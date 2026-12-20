@@ -5,7 +5,7 @@ mod osu_parser;
 mod scanner;
 mod unity_bundle;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -19,9 +19,13 @@ use models::{
     ChartViewItem, ExtractBatchResult, ExtractOptions, IndexResponse, SongDetailResponse, SongEntry,
 };
 
+struct LibraryState {
+    songs_by_id: HashMap<String, SongEntry>,
+    audio_samples: Arc<Vec<FsbSampleRef>>,
+}
+
 struct AppState {
-    songs_by_id: Mutex<HashMap<String, SongEntry>>,
-    audio_samples: Mutex<Arc<Vec<FsbSampleRef>>>,
+    library: Mutex<LibraryState>,
 }
 
 #[tauri::command]
@@ -38,14 +42,15 @@ async fn load_library(
     let root_path = scanner::normalize_game_root(path.as_deref());
     let root_str = root_path.to_string_lossy().to_string();
 
-    let (songs, samples, duration_ms) = tauri::async_runtime::spawn_blocking(move || {
-        let started = Instant::now();
-        let (songs, samples) = scanner::scan_library(&root_path)?;
-        let elapsed = started.elapsed().as_millis();
-        Ok::<_, String>((songs, samples, elapsed))
-    })
-    .await
-    .map_err(|e| format!("인덱싱 스레드 오류: {e}"))??;
+    let (songs, samples, scan_warnings, duration_ms) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let started = Instant::now();
+            let (songs, samples, warnings) = scanner::scan_library_with_warnings(&root_path)?;
+            let elapsed = started.elapsed().as_millis();
+            Ok::<_, String>((songs, samples, warnings, elapsed))
+        })
+        .await
+        .map_err(|e| format!("인덱싱 스레드 오류: {e}"))??;
 
     let total_songs = songs.len();
     let total_charts: usize = songs.iter().map(|s| s.chart_count).sum();
@@ -60,15 +65,16 @@ async fn load_library(
     let source_groups: Vec<String> = groups_set.into_iter().collect();
 
     {
-        let mut guard = state.audio_samples.lock().unwrap();
-        *guard = Arc::new(samples);
-    }
-    {
-        let mut map = state.songs_by_id.lock().unwrap();
-        map.clear();
+        let mut next_map = HashMap::with_capacity(songs.len());
         for s in &songs {
-            map.insert(s.id.clone(), s.clone());
+            next_map.insert(s.id.clone(), s.clone());
         }
+        let mut lib = state
+            .library
+            .lock()
+            .map_err(|_| "라이브러리 상태 잠금 오류".to_string())?;
+        lib.songs_by_id = next_map;
+        lib.audio_samples = Arc::new(samples);
     }
 
     Ok(IndexResponse {
@@ -79,6 +85,7 @@ async fn load_library(
         dlc_songs,
         audio_sample_count,
         source_groups,
+        scan_warnings,
         duration_ms,
         songs,
     })
@@ -90,8 +97,12 @@ async fn load_song_detail(
     id: String,
 ) -> Result<SongDetailResponse, String> {
     let song = {
-        let map = state.songs_by_id.lock().unwrap();
-        map.get(&id)
+        let lib = state
+            .library
+            .lock()
+            .map_err(|_| "라이브러리 상태 잠금 오류".to_string())?;
+        lib.songs_by_id
+            .get(&id)
             .cloned()
             .ok_or_else(|| format!("곡을 찾을 수 없습니다: {id}"))?
     };
@@ -145,15 +156,27 @@ async fn export_songs(
     output_dir: String,
     options: ExtractOptions,
 ) -> Result<ExtractBatchResult, String> {
-    let songs: Vec<SongEntry> = {
-        let map = state.songs_by_id.lock().unwrap();
-        ids.iter().filter_map(|u| map.get(u).cloned()).collect()
+    let trimmed_out = output_dir.trim();
+    if trimmed_out.is_empty() {
+        return Err("출력 폴더 경로를 지정해 주세요.".into());
+    }
+    let (songs, samples) = {
+        let lib = state
+            .library
+            .lock()
+            .map_err(|_| "라이브러리 상태 잠금 오류".to_string())?;
+        let mut seen = HashSet::new();
+        let songs: Vec<SongEntry> = ids
+            .iter()
+            .filter(|id| seen.insert(id.as_str()))
+            .filter_map(|u| lib.songs_by_id.get(u).cloned())
+            .collect();
+        (songs, lib.audio_samples.clone())
     };
     if songs.is_empty() {
         return Err("추출할 곡이 없습니다.".into());
     }
-    let samples = { state.audio_samples.lock().unwrap().clone() };
-    let out_path = PathBuf::from(output_dir);
+    let out_path = PathBuf::from(trimmed_out);
 
     tauri::async_runtime::spawn_blocking(move || {
         scanner::export_batch(&songs, &samples, &out_path, &options)
@@ -164,16 +187,24 @@ async fn export_songs(
 
 #[tauri::command]
 fn save_text_file(path: String, content: String) -> Result<usize, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("저장할 파일 경로가 비어 있습니다.".into());
+    }
     let bytes = content.as_bytes();
-    fs::write(&path, bytes).map_err(|e| format!("파일 저장 실패: {e}"))?;
+    fs::write(trimmed, bytes).map_err(|e| format!("파일 저장 실패: {e}"))?;
     Ok(bytes.len())
 }
 
 #[tauri::command]
 fn open_folder(path: String) -> Result<(), String> {
-    let p = Path::new(&path);
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("열 폴더 경로가 비어 있습니다.".into());
+    }
+    let p = Path::new(trimmed);
     if !p.exists() {
-        return Err(format!("경로가 존재하지 않습니다: {path}"));
+        return Err(format!("경로가 존재하지 않습니다: {trimmed}"));
     }
     Command::new("explorer")
         .arg(p)
@@ -186,8 +217,10 @@ fn open_folder(path: String) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState {
-            songs_by_id: Mutex::new(HashMap::new()),
-            audio_samples: Mutex::new(Arc::new(Vec::new())),
+            library: Mutex::new(LibraryState {
+                songs_by_id: HashMap::new(),
+                audio_samples: Arc::new(Vec::new()),
+            }),
         })
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![

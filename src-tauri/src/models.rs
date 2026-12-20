@@ -94,6 +94,7 @@ pub struct IndexResponse {
     pub dlc_songs: usize,
     pub audio_sample_count: usize,
     pub source_groups: Vec<String>,
+    pub scan_warnings: Vec<String>,
     pub duration_ms: u128,
     pub songs: Vec<SongEntry>,
 }

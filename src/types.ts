@@ -18,6 +18,7 @@ export interface IndexResponse {
   dlcSongs: number;
   audioSampleCount: number;
   sourceGroups: string[];
+  scanWarnings: string[];
   durationMs: number;
   songs: SongEntry[];
 }

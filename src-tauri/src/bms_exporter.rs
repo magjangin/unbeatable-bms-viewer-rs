@@ -5,6 +5,9 @@ use crate::models::ParsedChart;
 
 /// C# `ToString("0.###", CultureInfo.InvariantCulture)` 호환 포맷터
 fn format_bpm(v: f64) -> String {
+    if !v.is_finite() || v <= 0.0 {
+        return "120".to_string();
+    }
     let rounded = (v * 1000.0).round() / 1000.0;
     let s = format!("{rounded:.3}");
     let trimmed = s.trim_end_matches('0').trim_end_matches('.');
@@ -13,6 +16,15 @@ fn format_bpm(v: f64) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+/// BMS 헤더 줄에 개행/제어 문자가 섞여 다른 태그가 주입되지 않도록 정리
+fn sanitize_header_value(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -29,6 +41,10 @@ const LEAD_IN_THRESHOLD: f64 = 1.0 / 384.0;
 const SYNC_WARN_MS: f64 = 5.0;
 /// BMS `#BPMxx` 테이블 최대 개수 (01..FF)
 const MAX_BPM_IDS: usize = 255;
+/// BMS 마디 번호 오버플로 방지 상한 (`i32` 범위 안전)
+const MAX_BEAT: f64 = 99_999.0;
+/// 리드인 마디 상한
+const MAX_LEAD_IN_MEASURES: f64 = 10_000.0;
 
 fn gcd(mut a: usize, mut b: usize) -> usize {
     while b != 0 {
@@ -56,7 +72,7 @@ fn format_offset_ms(ms: f64) -> Option<String> {
 /// 가장 이른 이벤트(마디 단위)가 0보다 앞서면 필요한 리드인 마디 수(정수)를 돌려준다.
 fn lead_in_measures(min_beat: f64) -> f64 {
     if min_beat.is_finite() && min_beat < -LEAD_IN_THRESHOLD {
-        (-min_beat - 1e-9).ceil().max(0.0)
+        (-min_beat - 1e-9).ceil().clamp(0.0, MAX_LEAD_IN_MEASURES)
     } else {
         0.0
     }
@@ -66,29 +82,32 @@ fn lead_in_measures(min_beat: f64) -> f64 {
 fn chart_seconds_at(beat: f64, initial_bpm: f64, changes: &[(f64, f64)]) -> f64 {
     let mut sec = 0.0;
     let mut cur_beat = 0.0;
-    let mut cur_bpm = if initial_bpm > 0.0 {
+    let mut cur_bpm = if initial_bpm.is_finite() && initial_bpm > 0.0 {
         initial_bpm
     } else {
         120.0
     };
     for &(b, bpm) in changes {
-        if b >= beat {
+        if !b.is_finite() || b >= beat {
             break;
         }
         if b > cur_beat {
             sec += (b - cur_beat) * 240.0 / cur_bpm;
             cur_beat = b;
         }
-        if bpm > 0.0 {
+        if bpm.is_finite() && bpm > 0.0 {
             cur_bpm = bpm;
         }
     }
     sec + (beat - cur_beat) * 240.0 / cur_bpm
 }
 
-/// BPM 값 키 (1e-6 단위 반올림으로 부동소수 잡음만 같은 값으로 묶는다)
-fn bpm_key(bpm: f64) -> i64 {
-    (bpm * 1_000_000.0).round() as i64
+/// BPM 값 키 (1e-6 단위 반올림으로 부동소수 잡음만 같은 값으로 묶는다; 비유한·0 이하·극단값은 `None`)
+fn bpm_key(bpm: f64) -> Option<i64> {
+    if !bpm.is_finite() || bpm <= 0.0 || bpm > 1_000_000.0 {
+        return None;
+    }
+    Some((bpm * 1_000_000.0).round() as i64)
 }
 
 struct BpmTable {
@@ -103,7 +122,9 @@ impl BpmTable {
             defs: Vec::new(),
         };
         for bpm in bpms {
-            let key = bpm_key(bpm);
+            let Some(key) = bpm_key(bpm) else {
+                continue;
+            };
             if table.ids.contains_key(&key) || table.defs.len() >= MAX_BPM_IDS {
                 continue;
             }
@@ -115,7 +136,8 @@ impl BpmTable {
     }
 
     fn id_of(&self, bpm: f64) -> Option<&str> {
-        self.ids.get(&bpm_key(bpm)).map(String::as_str)
+        let key = bpm_key(bpm)?;
+        self.ids.get(&key).map(String::as_str)
     }
 }
 
@@ -146,7 +168,11 @@ struct EventGrid {
 impl EventGrid {
     /// (마디, 마디 안 위치, 1/192 마디 절대 틱)
     fn locate(beat: f64) -> (i32, f64, i64) {
-        let b = if beat.is_finite() { beat.max(0.0) } else { 0.0 };
+        let b = if beat.is_finite() {
+            beat.clamp(0.0, MAX_BEAT)
+        } else {
+            0.0
+        };
         let abs_tick = (b * BASE_TICKS as f64).round() as i64;
         let measure = abs_tick.div_euclid(BASE_TICKS) as i32;
         let pos = (b - measure as f64).clamp(0.0, 1.0);
@@ -330,28 +356,35 @@ pub fn to_bms_report(chart: &ParsedChart, title_override: Option<&str>) -> BmsOu
         .chain(chart.bpm_events.iter().map(|e| e.measure_beat))
         .fold(0.0_f64, f64::min);
     let lead = lead_in_measures(min_beat);
+    let initial_bpm = if chart.initial_bpm.is_finite() && chart.initial_bpm > 0.0 {
+        chart.initial_bpm
+    } else {
+        120.0
+    };
     let first = chart.bpm_events.first();
     let anchor_bpm = first
         .map(|e| e.bpm)
-        .filter(|b| *b > 0.0)
-        .unwrap_or(chart.initial_bpm);
-    let anchor_bpm = if anchor_bpm > 0.0 { anchor_bpm } else { 120.0 };
+        .filter(|b| b.is_finite() && *b > 0.0)
+        .unwrap_or(initial_bpm);
     let t0 = first
+        .filter(|e| e.time_sec.is_finite() && e.measure_beat.is_finite())
         .map(|e| e.time_sec - e.measure_beat * 240.0 / anchor_bpm)
         .unwrap_or(0.0)
         - lead * 240.0 / anchor_bpm;
-    let offset_ms = -t0 * 1000.0;
+    let offset_ms = if t0.is_finite() { -t0 * 1000.0 } else { 0.0 };
 
     let mut sb = String::with_capacity(8192);
     sb.push_str("*---------------------- HEADER FIELD\n");
     sb.push_str("#PLAYER 1\n");
-    let title = title_override.unwrap_or(&chart.title);
-    let _ = writeln!(sb, "#TITLE {title} [{}]", chart.chart_name);
-    if !chart.artist.trim().is_empty() {
-        let _ = writeln!(sb, "#ARTIST {}", chart.artist);
+    let title = sanitize_header_value(title_override.unwrap_or(&chart.title));
+    let chart_name = sanitize_header_value(&chart.chart_name);
+    let artist = sanitize_header_value(&chart.artist);
+    let _ = writeln!(sb, "#TITLE {title} [{chart_name}]");
+    if !artist.is_empty() {
+        let _ = writeln!(sb, "#ARTIST {artist}");
     }
     sb.push_str("#SUBTITLE UNBEATABLE\n");
-    let _ = writeln!(sb, "#BPM {}", format_bpm(chart.initial_bpm));
+    let _ = writeln!(sb, "#BPM {}", format_bpm(initial_bpm));
     sb.push_str("#BMSEDITER_PROFILE unbeatable\n");
     if let Some(v) = format_offset_ms(offset_ms) {
         let _ = writeln!(sb, "#BMSEDITER_OFFSET {v}");
@@ -384,6 +417,9 @@ pub fn to_bms_report(chart: &ParsedChart, title_override: Option<&str>) -> BmsOu
     let mut bpm_changes: Vec<(f64, f64)> = Vec::new();
 
     for ev in chart.bpm_events.iter().skip(1) {
+        if bpm_key(ev.bpm).is_none() || !ev.measure_beat.is_finite() {
+            continue;
+        }
         match bpm_table.id_of(ev.bpm) {
             Some(code) => {
                 grid.place(ev.measure_beat + lead, "08", code, SlotKind::Bpm);
@@ -444,9 +480,9 @@ pub fn to_bms_report(chart: &ParsedChart, title_override: Option<&str>) -> BmsOu
     let mut off_sync = 0usize;
     let mut max_dev_ms = 0.0_f64;
     for note in &chart.notes {
-        let chart_sec = chart_seconds_at(note.measure_beat + lead, chart.initial_bpm, &bpm_changes);
+        let chart_sec = chart_seconds_at(note.measure_beat + lead, initial_bpm, &bpm_changes);
         let dev_ms = ((chart_sec - note.time_sec) * 1000.0 - offset_ms).abs();
-        if dev_ms > SYNC_WARN_MS {
+        if dev_ms.is_finite() && dev_ms > SYNC_WARN_MS {
             off_sync += 1;
             max_dev_ms = max_dev_ms.max(dev_ms);
         }
@@ -616,5 +652,25 @@ Version:Hard
         let line = out.trim_end();
         assert!(line.starts_with("#00011:010101"), "{line}");
         assert_eq!(line.len() - "#00011:".len(), 128 * 2, "{line}");
+    }
+
+    #[test]
+    fn sanitizes_headers_and_handles_non_finite_values() {
+        let mut chart = osu_parser::parse("t", "Hard\r\n#BPM 999", "[HitObjects]\n0,192,0,1,0\n");
+        chart.artist = "Art\n#WAV01 bad.wav".to_string();
+        chart.initial_bpm = f64::INFINITY;
+        chart.bpm_events.push(crate::models::BpmEvent {
+            time_sec: 1.0,
+            measure_beat: 1.0,
+            bpm: f64::NAN,
+        });
+        chart.notes[0].measure_beat = 1e20;
+
+        let out = to_bms_report(&chart, Some("Title\r\n#PLAYER 2"));
+        assert!(!out.text.contains("\n#PLAYER 2"));
+        assert!(!out.text.contains("\n#BPM 999"));
+        assert!(!out.text.contains("\n#WAV01 bad.wav"));
+        assert!(out.text.contains("#BPM 120\n"));
+        assert!(out.text.contains("#9999916:01\n"));
     }
 }

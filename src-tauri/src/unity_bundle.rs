@@ -252,6 +252,9 @@ impl<'a> BinReader<'a> {
     }
 }
 
+const MAX_COMP_BLOCK_UNCOMP: usize = 512 * 1024 * 1024;
+const MAX_TYPE_TREE_DEPTH: usize = 128;
+
 fn decompress_block(
     compressed: &[u8],
     uncompressed_size: usize,
@@ -266,6 +269,11 @@ fn decompress_block(
                 return Err(format!(
                     "LZMA 블록이 너무 짧습니다: {} 바이트 (최소 5바이트 props 필요)",
                     compressed.len()
+                ));
+            }
+            if uncompressed_size > MAX_COMP_BLOCK_UNCOMP {
+                return Err(format!(
+                    "LZMA 블록 크기가 상한을 초과했습니다: {uncompressed_size} 바이트"
                 ));
             }
             let mut out = Vec::new();
@@ -289,8 +297,11 @@ fn decompress_block(
             }
             Ok(out)
         }
-        // LZ4 최대 압축률(약 255:1)을 넘는 크기는 손상된 블록 정보로 보고 할당 전에 거부한다.
-        2 | 3 if uncompressed_size > compressed.len().saturating_mul(255).saturating_add(64) => {
+        // LZ4 최대 압축률(약 255:1)과 상한(512 MiB)을 넘는 크기는 손상된 블록 정보로 보고 거부한다.
+        2 | 3
+            if uncompressed_size > MAX_COMP_BLOCK_UNCOMP
+                || uncompressed_size > compressed.len().saturating_mul(255).saturating_add(64) =>
+        {
             Err(format!(
                 "LZ4 블록 크기가 비정상입니다: {} → {uncompressed_size}",
                 compressed.len()
@@ -319,10 +330,12 @@ impl UnityBundle {
     pub fn open_assets_only(path: &Path) -> Result<Self, String> {
         let mut file =
             File::open(path).map_err(|e| format!("번들 열기 실패 ({}): {e}", path.display()))?;
-        let file_len = file
+        let file_len_u64 = file
             .metadata()
             .map_err(|e| format!("번들 메타데이터 실패: {e}"))?
-            .len() as usize;
+            .len();
+        let file_len = usize::try_from(file_len_u64)
+            .map_err(|_| "번들 크기가 메모리 주소 범위를 초과했습니다.".to_string())?;
 
         let head_len = file_len.min(512);
         let mut head = vec![0u8; head_len];
@@ -345,11 +358,17 @@ impl UnityBundle {
         if format_ver >= 7 {
             let rem = r.pos & 15;
             if rem != 0 {
-                r.pos += 16 - rem;
+                r.pos = r
+                    .pos
+                    .checked_add(16 - rem)
+                    .ok_or("번들 헤더 정렬 오프셋이 오버플로되었습니다.")?;
             }
         }
 
         let header_end = r.pos;
+        if header_end > file_len {
+            return Err("번들 헤더가 파일보다 큽니다.".into());
+        }
         let comp_type = flags & 0x3F;
         let info_at_end = (flags & 0x80) != 0;
 
@@ -359,15 +378,22 @@ impl UnityBundle {
             }
             (file_len - comp_info_size, header_end)
         } else {
-            if header_end + comp_info_size > file_len {
+            let info_end = header_end
+                .checked_add(comp_info_size)
+                .ok_or("번들 블록 정보 오프셋이 오버플로되었습니다.")?;
+            if info_end > file_len {
                 return Err("번들 헤더 블록 정보가 잘렸습니다.".into());
             }
-            (header_end, header_end + comp_info_size)
+            (header_end, info_end)
         };
 
         file.seek(SeekFrom::Start(info_offset as u64))
             .map_err(|e| format!("블록 정보 시크 실패: {e}"))?;
-        let mut info_comp = vec![0u8; comp_info_size];
+        let mut info_comp = Vec::new();
+        info_comp
+            .try_reserve_exact(comp_info_size)
+            .map_err(|e| format!("블록 정보 버퍼 할당 실패: {e}"))?;
+        info_comp.resize(comp_info_size, 0);
         file.read_exact(&mut info_comp)
             .map_err(|e| format!("블록 정보 읽기 실패: {e}"))?;
 
@@ -403,15 +429,21 @@ impl UnityBundle {
                 let l = e.name.to_ascii_lowercase();
                 !l.ends_with(".ress") && !l.ends_with(".resource")
             })
-            .map(|e| (e.offset + e.size) as usize)
+            .and_then(|e| e.offset.checked_add(e.size))
+            .and_then(|end| usize::try_from(end).ok())
             .unwrap_or(total_uncomp);
 
         let mut cur = blocks_start;
         if (flags & 0x200) != 0 {
             let rem = cur & 15;
             if rem != 0 {
-                cur += 16 - rem;
+                cur = cur
+                    .checked_add(16 - rem)
+                    .ok_or("데이터 블록 정렬 오프셋이 오버플로되었습니다.")?;
             }
+        }
+        if cur > file_len {
+            return Err("데이터 블록 시작 오프셋이 파일 범위를 초과했습니다.".into());
         }
         file.seek(SeekFrom::Start(cur as u64))
             .map_err(|e| format!("데이터 블록 시크 실패: {e}"))?;
@@ -424,8 +456,19 @@ impl UnityBundle {
             if data.len() >= needed_end {
                 break;
             }
-            if c_sz > file_len {
-                return Err(format!("데이터 블록 크기가 파일보다 큽니다: {c_sz} > {file_len}"));
+            let next_cur = cur
+                .checked_add(c_sz)
+                .ok_or("데이터 블록 오프셋이 오버플로되었습니다.")?;
+            if next_cur > file_len {
+                return Err(format!(
+                    "데이터 블록 크기가 파일 범위를 초과합니다: {next_cur} > {file_len}"
+                ));
+            }
+            cur = next_cur;
+            if comp_buf.capacity() < c_sz {
+                comp_buf
+                    .try_reserve(c_sz - comp_buf.len())
+                    .map_err(|e| format!("압축 블록 버퍼 할당 실패: {e}"))?;
             }
             comp_buf.resize(c_sz, 0);
             file.read_exact(&mut comp_buf)
@@ -599,7 +642,8 @@ impl<'a> SerializedFile<'a> {
         if version >= 22 {
             let _meta_size_64 = r.read_u32()?;
             let _file_size_64 = r.read_u64()?;
-            data_offset = r.read_u64()? as usize;
+            data_offset = usize::try_from(r.read_u64()?)
+                .map_err(|_| "SerializedFile data_offset이 주소 범위를 초과했습니다.".to_string())?;
             let _unk = r.read_i64()?;
         }
 
@@ -621,7 +665,8 @@ impl<'a> SerializedFile<'a> {
 
             let mut nodes = Vec::new();
             if enable_type_tree {
-                let node_count = r.read_count_i32(24, "TypeTree 노드")?;
+                let min_node_bytes = if version >= 19 { 32 } else { 24 };
+                let node_count = r.read_count_i32(min_node_bytes, "TypeTree 노드")?;
                 let str_buf_size = r.read_count_i32(1, "TypeTree 문자열 버퍼")?;
                 let mut raw_nodes = Vec::with_capacity(node_count);
                 for _ in 0..node_count {
@@ -661,16 +706,20 @@ impl<'a> SerializedFile<'a> {
             r.align4();
             let path_id = r.read_i64()?;
             let byte_start = if version >= 22 {
-                r.read_u64()? as usize
+                usize::try_from(r.read_u64()?)
+                    .map_err(|_| "오브젝트 byte_start가 주소 범위를 초과했습니다.".to_string())?
             } else {
                 r.read_u32()? as usize
             };
             let byte_size = r.read_u32()? as usize;
             let type_id = r.read_i32()? as usize;
+            let abs_byte_start = data_offset
+                .checked_add(byte_start)
+                .ok_or("오브젝트 시작 오프셋이 오버플로되었습니다.")?;
             let class_id = types.get(type_id).map(|t| t.class_id).unwrap_or(0);
             objects.push(ObjectInfo {
                 path_id,
-                byte_start: data_offset + byte_start,
+                byte_start: abs_byte_start,
                 byte_size,
                 type_id,
                 class_id,
@@ -765,6 +814,18 @@ fn read_node(
     nodes: &[TypeTreeNode],
     idx: usize,
 ) -> Result<(AssetValue, usize), String> {
+    read_node_depth(r, nodes, idx, 0)
+}
+
+fn read_node_depth(
+    r: &mut BinReader<'_>,
+    nodes: &[TypeTreeNode],
+    idx: usize,
+    depth: usize,
+) -> Result<(AssetValue, usize), String> {
+    if depth > MAX_TYPE_TREE_DEPTH {
+        return Err(format!("TypeTree 중첩 깊이가 상한({MAX_TYPE_TREE_DEPTH})을 초과했습니다."));
+    }
     let node = &nodes[idx];
     let end = subtree_end(nodes, idx);
     let align = (node.meta_flag & 0x4000) != 0;
@@ -810,8 +871,12 @@ fn read_node(
                     return Ok((AssetValue::Bytes(bytes), end));
                 }
                 let mut items = Vec::with_capacity(len.min(65536));
-                for _ in 0..len {
-                    let (v, _) = read_node(r, nodes, elem_idx)?;
+                for i in 0..len {
+                    let before_pos = r.pos;
+                    let (v, _) = read_node_depth(r, nodes, elem_idx, depth + 1)?;
+                    if i == 0 && r.pos == before_pos && len > 0 {
+                        return Err("TypeTree Array 원소가 데이터를 소비하지 않습니다.".into());
+                    }
                     items.push(v);
                 }
                 AssetValue::Array(items)
@@ -824,7 +889,7 @@ fn read_node(
             let mut c = idx + 1;
             while c < end {
                 let child_name = nodes[c].field_name.clone();
-                let (cv, next_c) = read_node(r, nodes, c)?;
+                let (cv, next_c) = read_node_depth(r, nodes, c, depth + 1)?;
                 map.insert(child_name, cv);
                 c = next_c;
             }
@@ -894,5 +959,50 @@ mod lzma_block_tests {
                 "{type_name} should reject negative length"
             );
         }
+    }
+
+    #[test]
+    fn read_node_rejects_zero_byte_array_and_excessive_depth() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&10_000i32.to_le_bytes());
+        let nodes = vec![
+            TypeTreeNode {
+                level: 0,
+                type_name: "Array".into(),
+                field_name: "arr".into(),
+                meta_flag: 0,
+            },
+            TypeTreeNode {
+                level: 1,
+                type_name: "int".into(),
+                field_name: "size".into(),
+                meta_flag: 0,
+            },
+            TypeTreeNode {
+                level: 1,
+                type_name: "EmptyStruct".into(),
+                field_name: "data".into(),
+                meta_flag: 0,
+            },
+        ];
+        let mut r = BinReader::new(&buf, false);
+        assert!(read_node(&mut r, &nodes, 0).is_err());
+
+        let deep_nodes: Vec<TypeTreeNode> = (0..=130u8)
+            .map(|lv| TypeTreeNode {
+                level: lv,
+                type_name: "Node".into(),
+                field_name: format!("n{lv}"),
+                meta_flag: 0,
+            })
+            .collect();
+        let mut r2 = BinReader::new(&[], false);
+        assert!(read_node(&mut r2, &deep_nodes, 0).is_err());
+    }
+
+    #[test]
+    fn decompress_block_rejects_huge_uncomp_size() {
+        assert!(decompress_block(&[0u8; 64], MAX_COMP_BLOCK_UNCOMP + 1, 1).is_err());
+        assert!(decompress_block(&[0u8; 10 * 1024 * 1024], MAX_COMP_BLOCK_UNCOMP + 1, 2).is_err());
     }
 }

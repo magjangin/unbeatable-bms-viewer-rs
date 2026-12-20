@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
@@ -50,19 +50,26 @@ export default function App() {
   const [lastExport, setLastExport] = useState<ExtractBatchResult | null>(null);
 
   const [statusNote, setStatusNote] = useState("준비됨");
+  const [libraryVersion, setLibraryVersion] = useState(0);
+  const scanSeqRef = useRef(0);
 
   const runIndex = useCallback(
     async (overridePath?: string) => {
+      const seq = ++scanSeqRef.current;
       setLoadingIndex(true);
       setStatusNote("UNBEATABLE 에셋(resources.assets + DLC + FSB5 뱅크) 병렬 스캔 중...");
       try {
         const res = await invoke<IndexResponse>("load_library", {
           path: (overridePath ?? gamePath) || null,
         });
+        if (seq !== scanSeqRef.current) return;
         setIndexData(res);
         setCheckedIds(new Set());
+        setLibraryVersion((v) => v + 1);
+        const warnSuffix =
+          res.scanWarnings.length > 0 ? ` · 스캔 경고 ${res.scanWarnings.length}건` : "";
         setStatusNote(
-          `스캔 완료: ${res.totalSongs}곡 / ${res.totalCharts}개 차트 (본편 ${res.baseSongs}, DLC ${res.dlcSongs}, FSB5 샘플 ${res.audioSampleCount}개) — ${res.durationMs} ms`
+          `스캔 완료: ${res.totalSongs}곡 / ${res.totalCharts}개 차트 (본편 ${res.baseSongs}, DLC ${res.dlcSongs}, FSB5 샘플 ${res.audioSampleCount}개) — ${res.durationMs} ms${warnSuffix}`
         );
         if (res.songs.length > 0) {
           setSelectedId(res.songs[0].id);
@@ -71,25 +78,35 @@ export default function App() {
           setDetail(null);
         }
       } catch (e) {
+        if (seq !== scanSeqRef.current) return;
         setStatusNote(`스캔 실패: ${String(e)}`);
       } finally {
-        setLoadingIndex(false);
+        if (seq === scanSeqRef.current) {
+          setLoadingIndex(false);
+        }
       }
     },
     [gamePath]
   );
 
   useEffect(() => {
+    let cancelled = false;
     void (async () => {
       try {
         const [defPath, ff] = await invoke<[string, string | null]>("get_default_paths");
+        if (cancelled) return;
         setGamePath(defPath);
         setFfmpegPath(ff);
         await runIndex(defPath);
       } catch (e) {
-        setStatusNote(`초기화 실패: ${String(e)}`);
+        if (!cancelled) {
+          setStatusNote(`초기화 실패: ${String(e)}`);
+        }
       }
     })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
@@ -117,7 +134,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [selectedId]);
+  }, [selectedId, libraryVersion]);
 
   const filteredSongs = useMemo(() => {
     if (!indexData) return [];
@@ -147,25 +164,33 @@ export default function App() {
   const currentChart = detail?.charts[selectedChartIdx] ?? null;
 
   const browseGameFolder = async () => {
-    const picked = await open({
-      directory: true,
-      multiple: false,
-      title: "UNBEATABLE 게임 폴더 선택",
-    });
-    if (typeof picked === "string") {
-      setGamePath(picked);
-      await runIndex(picked);
+    try {
+      const picked = await open({
+        directory: true,
+        multiple: false,
+        title: "UNBEATABLE 게임 폴더 선택",
+      });
+      if (typeof picked === "string") {
+        setGamePath(picked);
+        await runIndex(picked);
+      }
+    } catch (e) {
+      setStatusNote(`게임 폴더 선택 실패: ${String(e)}`);
     }
   };
 
   const browseOutputFolder = async () => {
-    const picked = await open({
-      directory: true,
-      multiple: false,
-      title: "추출 대상 폴더 선택",
-    });
-    if (typeof picked === "string") {
-      setOutputDir(picked);
+    try {
+      const picked = await open({
+        directory: true,
+        multiple: false,
+        title: "추출 대상 폴더 선택",
+      });
+      if (typeof picked === "string") {
+        setOutputDir(picked);
+      }
+    } catch (e) {
+      setStatusNote(`출력 폴더 선택 실패: ${String(e)}`);
     }
   };
 
@@ -230,8 +255,17 @@ export default function App() {
   };
 
   const runExport = async (ids: string[]) => {
+    if (exporting) return;
     if (ids.length === 0) {
       setStatusNote("추출할 곡을 먼저 선택해 주세요.");
+      return;
+    }
+    if (!outputDir.trim()) {
+      setStatusNote("출력 폴더를 먼저 지정해 주세요.");
+      return;
+    }
+    if (formats.length === 0 && !includeBms && !includeRawOsu) {
+      setStatusNote("추출할 항목(음원 포맷, .bms, .osu)을 하나 이상 선택해 주세요.");
       return;
     }
     setExporting(true);
@@ -406,6 +440,14 @@ export default function App() {
         </aside>
 
         <main className="right-pane">
+          {indexData && indexData.scanWarnings.length > 0 && (
+            <div
+              className="notice-box"
+              style={{ flexShrink: 0, maxHeight: 96, overflowY: "auto" }}
+            >
+              {indexData.scanWarnings.join("\n")}
+            </div>
+          )}
           {detail ? (
             <>
               <div className="detail-header">

@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use lofty::config::WriteOptions;
@@ -22,6 +23,15 @@ use crate::unity_bundle::{SerializedFile, UnityBundle, CLASS_TEXT_ASSET};
 pub const DEFAULT_GAME_PATH: &str = r"H:\steam\steamapps\common\UNBEATABLE";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 작업 종료/패닉 시에도 임시 `.fsb` 파일을 확실히 정리하는 RAII 가드
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
 
 fn unique_temp_path(ext: &str) -> PathBuf {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -152,35 +162,74 @@ fn difficulty_order(diff: &str) -> u32 {
     }
 }
 
-fn scan_assets_file(path: &Path, is_bundle: bool, source_group: &str) -> Vec<(OsuHeader, ChartSlot)> {
+fn scan_assets_file(
+    path: &Path,
+    is_bundle: bool,
+    source_group: &str,
+) -> (Vec<(OsuHeader, ChartSlot)>, Vec<String>) {
     let mut out = Vec::new();
+    let mut warnings = Vec::new();
     let file_str = path.to_string_lossy().to_string();
 
     if is_bundle {
-        let Ok(bundle) = UnityBundle::open_assets_only(path) else {
-            return out;
+        let bundle = match UnityBundle::open_assets_only(path) {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = format!("번들 열기 실패 ({}): {e}", path.display());
+                eprintln!("[unbeatable-bms-viewer-rs] {msg}");
+                warnings.push(msg);
+                return (out, warnings);
+            }
         };
         let Some(entry) = bundle.main_assets_entry() else {
-            return out;
+            let msg = format!("번들에 SerializedFile 엔트리가 없습니다 ({})", path.display());
+            eprintln!("[unbeatable-bms-viewer-rs] {msg}");
+            warnings.push(msg);
+            return (out, warnings);
         };
         let Some(bytes) = bundle.entry_bytes(entry) else {
-            return out;
+            let msg = format!(
+                "번들 엔트리 범위를 벗어났습니다 ({} :: {})",
+                path.display(),
+                entry.name
+            );
+            eprintln!("[unbeatable-bms-viewer-rs] {msg}");
+            warnings.push(msg);
+            return (out, warnings);
         };
-        let Ok(sf) = SerializedFile::parse(bytes) else {
-            return out;
+        let sf = match SerializedFile::parse(bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = format!("SerializedFile 파싱 실패 ({}): {e}", path.display());
+                eprintln!("[unbeatable-bms-viewer-rs] {msg}");
+                warnings.push(msg);
+                return (out, warnings);
+            }
         };
         collect_osu_text_assets(&sf, &file_str, source_group, true, &mut out);
     } else {
-        let Ok(bytes) = fs::read(path) else {
-            return out;
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = format!("에셋 파일 읽기 실패 ({}): {e}", path.display());
+                eprintln!("[unbeatable-bms-viewer-rs] {msg}");
+                warnings.push(msg);
+                return (out, warnings);
+            }
         };
-        let Ok(sf) = SerializedFile::parse(&bytes) else {
-            return out;
+        let sf = match SerializedFile::parse(&bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = format!("SerializedFile 파싱 실패 ({}): {e}", path.display());
+                eprintln!("[unbeatable-bms-viewer-rs] {msg}");
+                warnings.push(msg);
+                return (out, warnings);
+            }
         };
         collect_osu_text_assets(&sf, &file_str, source_group, false, &mut out);
     }
 
-    out
+    (out, warnings)
 }
 
 fn collect_osu_text_assets(
@@ -197,7 +246,7 @@ fn collect_osu_text_assets(
         if bytes.len() < 40 {
             continue;
         }
-        let head_len = bytes.len().min(256);
+        let head_len = bytes.len().min(512);
         let head = String::from_utf8_lossy(&bytes[..head_len]);
         let head_lower = head.to_ascii_lowercase();
         if !head_lower.contains("osu file format") && !head_lower.contains("[hitobjects]") {
@@ -231,7 +280,16 @@ fn collect_osu_text_assets(
 }
 
 /// 게임 폴더 병렬 스캔 (`resources.assets` + `StreamingAssets/DLC/*.dlc` + FSB5 오디오 뱅크)
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn scan_library(game_root: &Path) -> Result<(Vec<SongEntry>, Vec<FsbSampleRef>), String> {
+    let (songs, samples, _warnings) = scan_library_with_warnings(game_root)?;
+    Ok((songs, samples))
+}
+
+/// 게임 폴더 병렬 스캔 + 번들/에셋 파싱 경고 반환
+pub fn scan_library_with_warnings(
+    game_root: &Path,
+) -> Result<(Vec<SongEntry>, Vec<FsbSampleRef>, Vec<String>), String> {
     if !game_root.is_dir() {
         return Err(format!(
             "게임 폴더를 찾을 수 없습니다: {}",
@@ -280,7 +338,7 @@ pub fn scan_library(game_root: &Path) -> Result<(Vec<SongEntry>, Vec<FsbSampleRe
     }
 
     // 차트 스캔과 FSB5 뱅크 인덱싱을 병렬 실행
-    let (per_file_charts, audio_samples) = rayon::join(
+    let (per_file_results, audio_samples) = rayon::join(
         || {
             targets
                 .par_iter()
@@ -290,14 +348,16 @@ pub fn scan_library(game_root: &Path) -> Result<(Vec<SongEntry>, Vec<FsbSampleRe
         || fsb5::index_game_banks(game_root),
     );
 
-    // 곡별 그룹핑 (Title 기준 대소문자 무시)
+    // 곡별 그룹핑 (Title 기준 대소문자 무시, 유니코드 지원)
     let mut grouped: HashMap<String, Vec<(OsuHeader, ChartSlot)>> = HashMap::new();
-    for list in per_file_charts {
+    let mut scan_warnings: Vec<String> = Vec::new();
+    for (list, warns) in per_file_results {
+        scan_warnings.extend(warns);
         for (header, slot) in list {
             let group_key = if header.title.trim().is_empty() {
-                slot.name.to_ascii_lowercase()
+                slot.name.to_lowercase()
             } else {
-                header.title.to_ascii_lowercase()
+                header.title.to_lowercase()
             };
             grouped.entry(group_key).or_default().push((header, slot));
         }
@@ -319,11 +379,7 @@ pub fn scan_library(game_root: &Path) -> Result<(Vec<SongEntry>, Vec<FsbSampleRe
         slots.sort_by(|a, b| {
             difficulty_order(&a.difficulty)
                 .cmp(&difficulty_order(&b.difficulty))
-                .then_with(|| {
-                    a.name
-                        .to_ascii_lowercase()
-                        .cmp(&b.name.to_ascii_lowercase())
-                })
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
 
         let source_group = slots
@@ -341,7 +397,7 @@ pub fn scan_library(game_root: &Path) -> Result<(Vec<SongEntry>, Vec<FsbSampleRe
         let base_id = sanitize_file_name(&title);
         let mut id = base_id.clone();
         let mut dup = 2usize;
-        while !used_ids.insert(id.to_ascii_lowercase()) {
+        while !used_ids.insert(id.to_lowercase()) {
             id = format!("{base_id}_{dup}");
             dup += 1;
         }
@@ -360,13 +416,9 @@ pub fn scan_library(game_root: &Path) -> Result<(Vec<SongEntry>, Vec<FsbSampleRe
         });
     }
 
-    songs.sort_by(|a, b| {
-        a.title
-            .to_ascii_lowercase()
-            .cmp(&b.title.to_ascii_lowercase())
-    });
+    songs.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
 
-    Ok((songs, audio_samples))
+    Ok((songs, audio_samples, scan_warnings))
 }
 
 pub fn load_chart(song: &SongEntry, slot: &ChartSlot) -> ParsedChart {
@@ -451,13 +503,38 @@ fn embed_audio_tags(path: &Path, song: &SongEntry) -> Result<(), String> {
     Ok(())
 }
 
+fn reserve_unique_path(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+    shared_used: Option<&Mutex<HashSet<String>>>,
+) -> PathBuf {
+    let Some(shared) = shared_used else {
+        return dir.join(format!("{stem}.{ext}"));
+    };
+    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cand_stem = stem.to_string();
+    let mut dup = 2usize;
+    loop {
+        let cand_path = dir.join(format!("{cand_stem}.{ext}"));
+        let key = cand_path.to_string_lossy().to_lowercase();
+        if guard.insert(key) {
+            return cand_path;
+        }
+        cand_stem = format!("{stem}_{dup}");
+        dup += 1;
+    }
+}
+
 fn export_single_song(
     song: &SongEntry,
     audio_samples: &[FsbSampleRef],
     out_root: &Path,
     options: &ExtractOptions,
+    valid_formats: &[String],
     ffmpeg: Option<&Path>,
     base_name: String,
+    flat_used_paths: Option<&Mutex<HashSet<String>>>,
 ) -> SongExportResult {
     let mut exported_files = Vec::new();
     let mut warnings = Vec::new();
@@ -482,34 +559,28 @@ fn export_single_song(
         };
     }
 
-    // 1. 오디오 추출 (FSB5 → FFmpeg 변환)
-    if !options.formats.is_empty() {
+    // 1. 오디오 추출 (FSB5 스트리밍 추출 → FFmpeg 변환)
+    if !valid_formats.is_empty() {
         if let Some(sample) = fsb5::find_matching_sample(audio_samples, &song.audio_key, &song.title)
         {
             if let Some(ff) = ffmpeg {
-                match fsb5::extract_single_sample_fsb(sample) {
-                    Ok(fsb_bytes) => {
-                        let temp_fsb = unique_temp_path("fsb");
-                        if let Err(e) = fs::write(&temp_fsb, &fsb_bytes) {
-                            warnings.push(format!("임시 FSB 저장 실패: {e}"));
-                        } else {
-                            for fmt in &options.formats {
-                                let f = fmt.trim().to_ascii_lowercase();
-                                if !matches!(f.as_str(), "ogg" | "mp3" | "wav" | "flac") {
-                                    continue;
-                                }
-                                let out_path = dir.join(format!("{music_base}.{f}"));
-                                match convert_fsb_with_ffmpeg(ff, &temp_fsb, &out_path, &f) {
-                                    Ok(()) => {
-                                        if options.embed_tags {
-                                            let _ = embed_audio_tags(&out_path, song);
+                let temp_guard = TempFileGuard(unique_temp_path("fsb"));
+                match fsb5::write_single_sample_fsb(sample, &temp_guard.0) {
+                    Ok(()) => {
+                        for f in valid_formats {
+                            let out_path =
+                                reserve_unique_path(&dir, &music_base, f, flat_used_paths);
+                            match convert_fsb_with_ffmpeg(ff, &temp_guard.0, &out_path, f) {
+                                Ok(()) => {
+                                    if options.embed_tags {
+                                        if let Err(e) = embed_audio_tags(&out_path, song) {
+                                            warnings.push(format!("태그 삽입 실패 ({f}): {e}"));
                                         }
-                                        exported_files.push(out_path.to_string_lossy().to_string());
                                     }
-                                    Err(e) => warnings.push(e),
+                                    exported_files.push(out_path.to_string_lossy().to_string());
                                 }
+                                Err(e) => warnings.push(e),
                             }
-                            let _ = fs::remove_file(&temp_fsb);
                         }
                     }
                     Err(e) => warnings.push(format!("FSB5 샘플 추출 실패: {e}")),
@@ -531,7 +602,7 @@ fn export_single_song(
         let base_diff = sanitize_file_name(&slot.difficulty);
         let mut stem = format!("{prefix}{base_diff}");
         let mut dup = 2usize;
-        while !used_names.insert(stem.to_ascii_lowercase()) {
+        while !used_names.insert(stem.to_lowercase()) {
             stem = format!("{prefix}{base_diff}_{dup}");
             dup += 1;
         }
@@ -543,7 +614,7 @@ fn export_single_song(
                 warnings.push(format!("차트 '{}': {w}", slot.difficulty));
             }
             let bms = bms.text;
-            let bms_path = dir.join(format!("{stem}.bms"));
+            let bms_path = reserve_unique_path(&dir, &stem, "bms", flat_used_paths);
             match fs::write(&bms_path, bms.as_bytes()) {
                 Ok(()) => {
                     exported_files.push(bms_path.to_string_lossy().to_string());
@@ -554,7 +625,7 @@ fn export_single_song(
         }
 
         if options.include_raw_osu {
-            let osu_path = dir.join(format!("{stem}.osu"));
+            let osu_path = reserve_unique_path(&dir, &stem, "osu", flat_used_paths);
             match fs::write(&osu_path, slot.raw_osu_text.as_bytes()) {
                 Ok(()) => exported_files.push(osu_path.to_string_lossy().to_string()),
                 Err(e) => warnings.push(format!("원본 .osu 저장 실패 ({}): {e}", slot.difficulty)),
@@ -582,7 +653,16 @@ pub fn export_batch(
     let started = Instant::now();
     let ffmpeg = find_ffmpeg();
 
-    // 평탄/폴더 레이아웃 모두 곡 이름을 한 번의 추출 안에서 대소문자 무시로 중복 제거한다.
+    let mut seen_formats = HashSet::new();
+    let valid_formats: Vec<String> = options
+        .formats
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "ogg" | "mp3" | "wav" | "flac"))
+        .filter(|s| seen_formats.insert(s.clone()))
+        .collect();
+
+    // 평탄/폴더 레이아웃 모두 곡 이름을 한 번의 추출 안에서 대소문자 무시(유니코드)로 중복 제거한다.
     let mut used = HashSet::new();
     let base_names: Vec<String> = songs
         .iter()
@@ -594,7 +674,7 @@ pub fn export_batch(
             };
             let mut cand = base.clone();
             let mut n = 2;
-            while !used.insert(cand.to_ascii_lowercase()) {
+            while !used.insert(cand.to_lowercase()) {
                 cand = format!("{base} ({n})");
                 n += 1;
             }
@@ -602,11 +682,24 @@ pub fn export_batch(
         })
         .collect();
 
+    let flat_used_paths = options
+        .flat_layout
+        .then(|| Mutex::new(HashSet::<String>::new()));
+
     let results: Vec<SongExportResult> = songs
         .par_iter()
         .zip(base_names.into_par_iter())
         .map(|(song, base)| {
-            export_single_song(song, audio_samples, out_root, options, ffmpeg.as_deref(), base)
+            export_single_song(
+                song,
+                audio_samples,
+                out_root,
+                options,
+                &valid_formats,
+                ffmpeg.as_deref(),
+                base,
+                flat_used_paths.as_ref(),
+            )
         })
         .collect();
 
