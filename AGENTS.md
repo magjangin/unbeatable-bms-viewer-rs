@@ -3,7 +3,7 @@
 **UNBEATABLE (Steam App ID `2240620`)** 전용 독립 BMS 뷰어 & 추출기의 **Tauri v2 + Rust + React** 완전 이식판.
 
 ## 1. 대상 게임 및 에셋 구조
-- **기본 설치 경로:** `H:\steam\steamapps\common\UNBEATABLE`
+- **기본 설치 경로:** `H:\steam\steamapps\common\UNBEATABLE` (Steam Build `27282936`, LastUpdated `2026-12-11`, `AutoUpdateBehavior=0` 미고정)
 - **엔진 / 포맷:** Unity 6 (`6000.3.6f1`, `SerializedFile` v22, `enable_type_tree = false`) + UnityFS v8 DLC 번들(`LZ4HC`, `flags & 0x200` 블록 정렬)
 - **스캔 대상:**
   - `UNBEATABLE_Data\resources.assets` (본편 공식 비트맵, TypeTree 미포함 TextAsset 직접 바이너리 리더 폴백)
