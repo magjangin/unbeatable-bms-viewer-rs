@@ -118,7 +118,7 @@ pub fn parse(song_id: &str, chart_name: &str, raw: &str) -> ParsedChart {
                 if t_ms.is_finite() && beat_len.is_finite() && beat_len > 0.0 {
                     let bpm = 60000.0 / beat_len;
                     if bpm.is_finite() && bpm > 0.0 && bpm <= MAX_BPM {
-                        let uninherited = p6.map_or(true, |s| s.trim() != "0");
+                        let uninherited = p6.is_none_or(|s| s.trim() != "0");
                         if uninherited {
                             timing_raw.push((t_ms, bpm));
                         }

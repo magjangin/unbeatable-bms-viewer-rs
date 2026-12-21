@@ -339,7 +339,7 @@ pub struct BmsOutput {
 
 /// UNBEATABLE 차트를 `#BMSEDITER_PROFILE unbeatable` 규격(.bms)으로 변환한다.
 /// - 채널: 16(R-Top), 11(R-Mid), 12(R-Low), 13(L-Top), 14(L-Mid), 15(L-Low), 18(Flip)
-/// (경고가 필요 없는 호출용 간편 함수 — 앱 본체는 [`to_bms_report`]를 쓴다)
+///   (경고가 필요 없는 호출용 간편 함수 — 앱 본체는 [`to_bms_report`]를 쓴다)
 #[allow(dead_code)]
 pub fn to_bms(chart: &ParsedChart, title_override: Option<&str>) -> String {
     to_bms_report(chart, title_override).text

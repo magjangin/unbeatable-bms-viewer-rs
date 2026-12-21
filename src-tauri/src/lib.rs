@@ -64,10 +64,15 @@ async fn load_library(
     }
     let source_groups: Vec<String> = groups_set.into_iter().collect();
 
-    {
+    let response_songs = {
         let mut next_map = HashMap::with_capacity(songs.len());
-        for s in &songs {
-            next_map.insert(s.id.clone(), s.clone());
+        let mut summaries = Vec::with_capacity(songs.len());
+        for mut s in songs {
+            let charts = std::mem::take(&mut s.charts);
+            // IndexResponse는 charts를 직렬화하지 않으므로 대용량 .osu 원문 복제를 피한다.
+            summaries.push(s.clone());
+            s.charts = charts;
+            next_map.insert(s.id.clone(), s);
         }
         let mut lib = state
             .library
@@ -75,7 +80,8 @@ async fn load_library(
             .map_err(|_| "라이브러리 상태 잠금 오류".to_string())?;
         lib.songs_by_id = next_map;
         lib.audio_samples = Arc::new(samples);
-    }
+        summaries
+    };
 
     Ok(IndexResponse {
         game_root: root_str,
@@ -87,7 +93,7 @@ async fn load_library(
         source_groups,
         scan_warnings,
         duration_ms,
-        songs,
+        songs: response_songs,
     })
 }
 
@@ -205,6 +211,9 @@ fn open_folder(path: String) -> Result<(), String> {
     let p = Path::new(trimmed);
     if !p.exists() {
         return Err(format!("경로가 존재하지 않습니다: {trimmed}"));
+    }
+    if !p.is_dir() {
+        return Err(format!("폴더 경로가 아닙니다: {trimmed}"));
     }
     Command::new("explorer")
         .arg(p)

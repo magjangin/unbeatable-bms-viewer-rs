@@ -126,7 +126,11 @@ export default function App() {
           setSelectedChartIdx(0);
         }
       } catch (e) {
-        if (!cancelled) setStatusNote(`곡 로드 실패: ${String(e)}`);
+        if (!cancelled) {
+          setDetail(null);
+          setSelectedChartIdx(0);
+          setStatusNote(`곡 로드 실패: ${String(e)}`);
+        }
       } finally {
         if (!cancelled) setLoadingDetail(false);
       }
@@ -464,7 +468,7 @@ export default function App() {
                 <div style={{ display: "flex", gap: 6 }}>
                   <button
                     className="btn btn-sky"
-                    disabled={exporting}
+                    disabled={exporting || loadingDetail}
                     onClick={() => void runExport([detail.id])}
                   >
                     <Download size={14} /> 현재 곡 추출
@@ -496,13 +500,13 @@ export default function App() {
 
                 {activeTab !== "extract" && currentChart && (
                   <div style={{ display: "flex", gap: 6 }}>
-                    <button className="btn" onClick={copyBms}>
+                    <button className="btn" onClick={copyBms} disabled={loadingDetail}>
                       <Copy size={13} /> 복사
                     </button>
                     <button
                       className="btn btn-primary"
                       onClick={saveCurrentChart}
-                      disabled={exporting || savingFile}
+                      disabled={exporting || savingFile || loadingDetail}
                     >
                       <Save size={13} /> {activeTab === "osu" ? ".osu 저장" : ".bms 저장"}
                     </button>
@@ -640,7 +644,7 @@ export default function App() {
                       </button>
                       <button
                         className="btn btn-sky"
-                        disabled={exporting}
+                        disabled={exporting || loadingDetail}
                         onClick={() => void runExport([detail.id])}
                       >
                         <FileCode2 size={14} /> 현재 곡만 추출

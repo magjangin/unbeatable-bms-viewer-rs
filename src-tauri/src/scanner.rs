@@ -116,7 +116,7 @@ pub fn sanitize_file_name(name: &str) -> String {
     }
     s = s
         .trim()
-        .trim_end_matches(|c: char| c == '.' || c == ' ')
+        .trim_end_matches(['.', ' '])
         .to_string();
     if s.is_empty() {
         s = "untitled".to_string();
@@ -311,21 +311,25 @@ pub fn scan_library_with_warnings(
         targets.push((res_assets, false, "본편".to_string()));
     }
 
+    let mut scan_warnings: Vec<String> = Vec::new();
     let dlc_dir = data_dir.join("StreamingAssets").join("DLC");
     if dlc_dir.is_dir() {
-        let mut dlcs: Vec<PathBuf> = fs::read_dir(&dlc_dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok().map(|x| x.path()))
-            .filter(|p| {
-                p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("dlc"))
-                        .unwrap_or(false)
-            })
-            .collect();
+        let mut dlcs: Vec<PathBuf> = match fs::read_dir(&dlc_dir) {
+            Ok(entries) => entries
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("dlc"))
+                            .unwrap_or(false)
+                })
+                .collect(),
+            Err(e) => {
+                scan_warnings.push(format!("DLC 폴더 읽기 실패 ({}): {e}", dlc_dir.display()));
+                Vec::new()
+            }
+        };
         dlcs.sort();
         for dlc in dlcs {
             let group_name = dlc
@@ -350,7 +354,6 @@ pub fn scan_library_with_warnings(
 
     // 곡별 그룹핑 (Title 기준 대소문자 무시, 유니코드 지원)
     let mut grouped: HashMap<String, Vec<(OsuHeader, ChartSlot)>> = HashMap::new();
-    let mut scan_warnings: Vec<String> = Vec::new();
     for (list, warns) in per_file_results {
         scan_warnings.extend(warns);
         for (header, slot) in list {
@@ -416,7 +419,7 @@ pub fn scan_library_with_warnings(
         });
     }
 
-    songs.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    songs.sort_by_cached_key(|a| a.title.to_lowercase());
 
     Ok((songs, audio_samples, scan_warnings))
 }

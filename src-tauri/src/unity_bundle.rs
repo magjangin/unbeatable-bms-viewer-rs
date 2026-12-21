@@ -145,7 +145,7 @@ impl<'a> BinReader<'a> {
     }
 
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.pos.checked_add(n).map_or(true, |e| e > self.data.len()) {
+        if self.pos.checked_add(n).is_none_or(|e| e > self.data.len()) {
             return Err(format!(
                 "바이너리 EOF: pos={} need={} len={}",
                 self.pos,
@@ -373,8 +373,8 @@ impl UnityBundle {
         let info_at_end = (flags & 0x80) != 0;
 
         let (info_offset, blocks_start) = if info_at_end {
-            if file_len < comp_info_size {
-                return Err("번들 블록 정보 영역이 잘렸습니다.".into());
+            if file_len < comp_info_size || file_len - comp_info_size < header_end {
+                return Err("번들 블록 정보 영역이 잘렸거나 헤더와 겹칩니다.".into());
             }
             (file_len - comp_info_size, header_end)
         } else {
@@ -870,6 +870,7 @@ fn read_node_depth(
                     }
                     return Ok((AssetValue::Bytes(bytes), end));
                 }
+                r.check_count(len, 1, "Array")?;
                 let mut items = Vec::with_capacity(len.min(65536));
                 for i in 0..len {
                     let before_pos = r.pos;

@@ -75,9 +75,10 @@ pub fn index_bank_file(bank_path: &Path) -> Vec<FsbSampleRef> {
             break;
         }
         let to_read = ((file_len - pos) as usize).min(CHUNK_SIZE);
-        let Ok(n) = file.read(&mut buf[..to_read]) else {
+        if file.read_exact(&mut buf[..to_read]).is_err() {
             break;
-        };
+        }
+        let n = to_read;
         if n < 4 {
             break;
         }
@@ -184,7 +185,7 @@ fn parse_fsb5_at(
     let mut raw_samples: Vec<(Vec<u8>, u64)> = Vec::with_capacity(num_samples);
     let mut cur = 0usize;
     for _ in 0..num_samples {
-        if cur.checked_add(8).map_or(true, |e| e > shdr_buf.len()) {
+        if cur.checked_add(8).is_none_or(|e| e > shdr_buf.len()) {
             return None;
         }
         let start = cur;
@@ -198,14 +199,14 @@ fn parse_fsb5_at(
         }
 
         while has_next {
-            if cur.checked_add(4).map_or(true, |e| e > shdr_buf.len()) {
+            if cur.checked_add(4).is_none_or(|e| e > shdr_buf.len()) {
                 return None;
             }
             let chdr = read_u32_le(shdr_buf, cur)?;
             cur += 4;
             has_next = (chdr & 1) != 0;
             let csize = ((chdr >> 1) & 0x00FF_FFFF) as usize;
-            if cur.checked_add(csize).map_or(true, |e| e > shdr_buf.len()) {
+            if cur.checked_add(csize).is_none_or(|e| e > shdr_buf.len()) {
                 return None;
             }
             cur += csize;
