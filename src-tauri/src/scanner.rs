@@ -232,6 +232,15 @@ fn scan_assets_file(
     (out, warnings)
 }
 
+/// 비트맵 텍스트인지 본문 전체에서 `[HitObjects]`를 찾아 판단한다. 게임에는 `osu file format` 줄 없이
+/// `//output from TaroNuke's unity editor`로 시작하는 비트맵이 많고, 그 `[HitObjects]`는 1600바이트 뒤에도 있어
+/// 앞부분만 보면 조용히 빠진다.
+fn is_beatmap_text(bytes: &[u8]) -> bool {
+    const MARKER: &[u8] = b"[HitObjects]";
+    !bytes[..bytes.len().min(256)].contains(&0) // 오디오 뱅크 같은 이진 자료는 바로 제외
+        && bytes.windows(MARKER.len()).any(|w| w == MARKER)
+}
+
 fn collect_osu_text_assets(
     sf: &SerializedFile<'_>,
     file_str: &str,
@@ -243,13 +252,7 @@ fn collect_osu_text_assets(
         let Ok((name, bytes)) = sf.read_text_asset(info) else {
             continue;
         };
-        if bytes.len() < 40 {
-            continue;
-        }
-        let head_len = bytes.len().min(512);
-        let head = String::from_utf8_lossy(&bytes[..head_len]);
-        let head_lower = head.to_ascii_lowercase();
-        if !head_lower.contains("osu file format") && !head_lower.contains("[hitobjects]") {
+        if !is_beatmap_text(&bytes) {
             continue;
         }
 
@@ -722,6 +725,20 @@ pub fn export_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beatmap_text_is_found_even_when_hit_objects_is_far_behind() {
+        // 게임의 141개 비트맵은 "osu file format" 줄이 없고 [HitObjects]가 뒤쪽에 있다
+        let text = format!(
+            "//output from TaroNuke's unity editor v1.05\n[General]\n{}[HitObjects]\n0,192,1000,1,0\n",
+            "//comment line\n".repeat(200)
+        );
+        assert!(is_beatmap_text(text.as_bytes()));
+        assert!(is_beatmap_text(b"osu file format v14\n[HitObjects]\n"));
+        assert!(!is_beatmap_text(b"Dear Diary,Dear Diary/audio.wav"));
+        assert!(!is_beatmap_text(b"RIFF\0\0\0\0FEV [HitObjects]"));
+        assert!(!is_beatmap_text(b""));
+    }
 
     #[test]
     fn sanitize_handles_reserved_device_names_case_insensitively() {

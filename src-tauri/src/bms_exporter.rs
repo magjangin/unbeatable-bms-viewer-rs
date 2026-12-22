@@ -45,6 +45,8 @@ const MAX_BPM_IDS: usize = 255;
 const MAX_BEAT: f64 = 99_999.0;
 /// 리드인 마디 상한
 const MAX_LEAD_IN_MEASURES: f64 = 10_000.0;
+/// BMS 에디터가 받아들이는 오프셋 한계(ms). 넘으면 에디터가 어차피 자르므로 여기서 자르고 경고한다.
+const EDITOR_OFFSET_LIMIT_MS: f64 = 60_000.0;
 
 fn gcd(mut a: usize, mut b: usize) -> usize {
     while b != 0 {
@@ -289,7 +291,8 @@ fn resolve_line(events: &[GridEvent]) -> (usize, Vec<(usize, &str)>, usize) {
             SlotKind::HoldEnd => &[0, -1, 1],
             SlotKind::HoldStart => &[0, 1],
             SlotKind::Bpm => &[0],
-            SlotKind::Tap => &[0, 1, -1],
+            // 한 순간에 같은 채널로 최대 5개까지 겹친다. 마디 첫 칸이면 앞쪽이 없으므로 뒤로 4칸까지 본다
+            SlotKind::Tap => &[0, 1, -1, 2, -2, 3, -3, 4],
         };
         let free = deltas
             .iter()
@@ -312,7 +315,7 @@ fn collect_warnings(merged: usize, dropped_bpm: usize, sync: Option<(usize, f64)
     let mut w = Vec::new();
     if merged > 0 {
         w.push(format!(
-            "같은 채널·위치에 겹친 이벤트 {merged}개를 1/768 마디 안에 배치하지 못해 합쳤습니다."
+            "같은 채널·위치에 겹친 이벤트 {merged}개를 옆 빈 칸에도 배치하지 못해 합쳤습니다."
         ));
     }
     if dropped_bpm > 0 {
@@ -386,7 +389,8 @@ pub fn to_bms_report(chart: &ParsedChart, title_override: Option<&str>) -> BmsOu
     sb.push_str("#SUBTITLE UNBEATABLE\n");
     let _ = writeln!(sb, "#BPM {}", format_bpm(initial_bpm));
     sb.push_str("#BMSEDITER_PROFILE unbeatable\n");
-    if let Some(v) = format_offset_ms(offset_ms) {
+    let clamped_offset_ms = offset_ms.clamp(-EDITOR_OFFSET_LIMIT_MS, EDITOR_OFFSET_LIMIT_MS);
+    if let Some(v) = format_offset_ms(clamped_offset_ms) {
         let _ = writeln!(sb, "#BMSEDITER_OFFSET {v}");
     }
 
@@ -488,9 +492,16 @@ pub fn to_bms_report(chart: &ParsedChart, title_override: Option<&str>) -> BmsOu
         }
     }
 
+    let mut warnings = collect_warnings(merged, dropped_bpm, Some((off_sync, max_dev_ms)));
+    if offset_ms.abs() > EDITOR_OFFSET_LIMIT_MS {
+        warnings.push(format!(
+            "오디오 오프셋 {offset_ms:.1}ms가 에디터 한계(±60000ms)를 넘어 잘렸습니다."
+        ));
+    }
+
     BmsOutput {
         text: sb,
-        warnings: collect_warnings(merged, dropped_bpm, Some((off_sync, max_dev_ms))),
+        warnings,
     }
 }
 
@@ -604,6 +615,33 @@ Version:Hard
             .iter()
             .any(|(ch, _, b, c)| ch == "16" && c == "05" && (b - end_beat).abs() < 1e-9));
         assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    }
+
+    #[test]
+    fn simultaneous_taps_up_to_five_are_all_kept() {
+        let mut grid = EventGrid::default();
+        for code in ["01", "02", "03", "04", "0A"] {
+            grid.place(1.0, "11", code, SlotKind::Tap);
+        }
+        for code in ["05", "06", "07", "08", "09"] {
+            grid.place(1.5, "11", code, SlotKind::Tap);
+        }
+        let mut out = String::new();
+        assert_eq!(grid.render(&mut out), 0);
+        assert!(out.starts_with("#00111:010203040A"), "{out}");
+        assert!(out.contains("0907050608"), "{out}");
+    }
+
+    #[test]
+    fn offset_beyond_editor_limit_is_clamped_with_warning() {
+        let chart = osu_parser::parse(
+            "t",
+            "Hard",
+            "[TimingPoints]\n67709.88,500,4,2,0,100,1,0\n[HitObjects]\n0,192,70000,1,0,0:0:0:0:\n",
+        );
+        let out = to_bms_report(&chart, None);
+        assert!(out.text.contains("#BMSEDITER_OFFSET -60000"), "{}", out.text);
+        assert!(out.warnings.iter().any(|w| w.contains("±60000ms")), "{:?}", out.warnings);
     }
 
     #[test]
