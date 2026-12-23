@@ -20,11 +20,11 @@ It is a port of `unbeatable-bms-viewer` (built with C#/.NET 10 + Avalonia) to **
 - `#BMSEDITER_PROFILE unbeatable`
 - Channels: right Top / Mid / Low `16` / `11` / `12`, left Top / Mid / Low `13` / `14` / `15`, Flip / Center `18`
 - BPM changes on channel `08`
-- Notes are placed at 192 ticks per measure, then reduced by the greatest common divisor.
+- Notes are placed at 768 ticks per measure, then reduced by the greatest common divisor.
 
 ## BMS Output Rules
 - **Offset:** The time (ms) of the first uninherited timing point is taken as the audio time where measure 0 starts (same as the parser's time model). Calling that time `T0` seconds, `#BMSEDITER_OFFSET <-T0×1000>` (ms, up to 4 decimals, omitted when 0) is written right below `#BMSEDITER_PROFILE`. The editor treats chart time = audio time + ms/1000, so chart time − audio time is the same for every note. If notes come before measure 0, whole lead-in measures are added and folded into the offset.
-- **Collisions:** events that land on the same channel and slot are never overwritten. Only a measure line that collides, or whose positions 192 divisions would round, is refined to 384 or 768 divisions; if they still collide at 768 (simultaneous notes, hold end = next hold start), the hold end marker stays in place and the other event moves to a free slot 1/768 measure away (up to 4 slots for tap notes). Only when no slot is free are events merged, and the count is shown as a warning.
+- **Collisions:** events that land on the same channel and slot are never overwritten. If they collide (simultaneous notes, hold end = next hold start), the hold end marker stays in place and the other event moves to a free slot 1/768 measure away (up to 4 slots for tap notes). Only when no slot is free are events merged, and the count is shown as a warning.
 - **BPM table:** values equal to 1e-6 are merged and written as `#BPM01`..`#BPMFF` (255 entries). Changes that do not fit are counted in a warning.
 - **Warnings and errors:** bundle/asset scan warnings appear in the yellow banner and status bar; conversion warnings appear in the yellow box on the BMS tab and in the export log; errors such as failed tagging or saves appear in the status bar and the export log with the reason.
 - **File names:** forbidden characters (`<>:"/\|?*`) and control characters become `_`, names are cut to 120 characters and trailing spaces/dots are removed. `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9` and `LPT1`–`LPT9` (any case, with or without extension) get a `_`, and duplicate names within one export get a number.

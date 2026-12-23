@@ -31,10 +31,8 @@ fn sanitize_header_value(s: &str) -> String {
 // 공통 출력 규칙: 오프셋 · BPM 테이블 · 충돌 없는 마디 그리드
 // ---------------------------------------------------------------------------
 
-/// 한 마디 라인에 시도하는 해상도. 192에서 칸이 겹치면 384 → 768 순으로 세분화한다.
-const GRID_RESOLUTIONS: [usize; 3] = [192, 384, 768];
-/// 마디 배정(어느 마디에 속하는지)은 기존과 같이 1/192 마디 반올림으로 결정한다.
-const BASE_TICKS: i64 = 192;
+/// 가장 고운 분할(한 마디 768칸)
+const FINE_TICKS: usize = 768;
 /// 마디 0보다 이만큼(1/384 마디) 이상 앞선 이벤트가 있으면 리드인 마디를 추가한다.
 const LEAD_IN_THRESHOLD: f64 = 1.0 / 384.0;
 /// 음원 시각 ↔ BPM 모델 불일치 경고 임계값 (ms)
@@ -168,21 +166,23 @@ struct EventGrid {
 }
 
 impl EventGrid {
-    /// (마디, 마디 안 위치, 1/192 마디 절대 틱)
-    fn locate(beat: f64) -> (i32, f64, i64) {
+    /// (마디, 마디 안 위치)
+    fn locate(beat: f64) -> (i32, f64) {
         let b = if beat.is_finite() {
             beat.clamp(0.0, MAX_BEAT)
         } else {
             0.0
         };
-        let abs_tick = (b * BASE_TICKS as f64).round() as i64;
-        let measure = abs_tick.div_euclid(BASE_TICKS) as i32;
+        // 마디 끝에서 반올림으로 다음 마디 첫 칸이 되는 이벤트는 다음 마디로 넘긴다
+        let whole = b.floor();
+        let carry = (fine_tick(b - whole) >= FINE_TICKS) as i64;
+        let measure = (whole as i64).saturating_add(carry).min(i32::MAX as i64) as i32;
         let pos = (b - measure as f64).clamp(0.0, 1.0);
-        (measure, pos, abs_tick)
+        (measure, pos)
     }
 
     fn place(&mut self, beat: f64, channel: &str, code: &str, kind: SlotKind) {
-        let (measure, pos, _) = Self::locate(beat);
+        let (measure, pos) = Self::locate(beat);
         if measure > self.max_measure {
             self.max_measure = measure;
         }
@@ -217,22 +217,26 @@ impl EventGrid {
     }
 }
 
-fn tick_at(pos: f64, res: usize) -> usize {
-    ((pos * res as f64).round().max(0.0) as usize).min(res - 1)
+/// 마디 안 위치를 놓을 768분할 칸(마디 끝이면 768). 192분할로 반올림하면 1/128·1/256마디나 5·7연음이
+/// 최대 1/384마디 어긋난다(줄 길이는 `render`가 최대공약수로 줄이므로 길어지지 않는다).
+fn fine_tick(pos: f64) -> usize {
+    (pos * FINE_TICKS as f64).round().max(0.0) as usize
+}
+
+fn tick_at(pos: f64) -> usize {
+    fine_tick(pos).min(FINE_TICKS - 1)
 }
 
 /// 한 라인의 이벤트를 칸에 배치한다. 반환: (해상도, (틱, 코드) 목록, 합쳐진 이벤트 수)
 fn resolve_line(events: &[GridEvent]) -> (usize, Vec<(usize, &str)>, usize) {
-    let finest = GRID_RESOLUTIONS[GRID_RESOLUTIONS.len() - 1];
-
     // 같은 위치의 BPM 변경은 마지막 값만 의미가 있으므로 덮어쓴다 (경고 대상 아님).
     let mut evs: Vec<&GridEvent> = Vec::with_capacity(events.len());
     for e in events {
         if e.kind == SlotKind::Bpm {
-            let t = tick_at(e.pos, finest);
+            let t = tick_at(e.pos);
             if let Some(i) = evs
                 .iter()
-                .position(|o| o.kind == SlotKind::Bpm && tick_at(o.pos, finest) == t)
+                .position(|o| o.kind == SlotKind::Bpm && tick_at(o.pos) == t)
             {
                 evs[i] = e;
                 continue;
@@ -241,35 +245,17 @@ fn resolve_line(events: &[GridEvent]) -> (usize, Vec<(usize, &str)>, usize) {
         evs.push(e);
     }
 
-    // 1) 192 → 384 → 768 중 모든 이벤트가 서로 다른 칸에 들어가는 해상도.
-    //    모든 위치를 정확히 나타내는(반올림 오차 없는) 해상도를 먼저 고르고, 없으면 가장 거친 것.
-    let exact = |res: usize| {
-        evs.iter().all(|e| {
-            let x = e.pos * res as f64;
-            (x - x.round()).abs() < 1e-4
-        })
-    };
-    for exact_only in [true, false] {
-        for &res in &GRID_RESOLUTIONS {
-            if exact_only && !exact(res) {
-                continue;
-            }
-            let ticks: Vec<usize> = evs.iter().map(|e| tick_at(e.pos, res)).collect();
-            let mut seen = vec![false; res];
-            if ticks
-                .iter()
-                .all(|&t| !std::mem::replace(&mut seen[t], true))
-            {
-                let slots = ticks
-                    .into_iter()
-                    .zip(evs.iter().map(|e| e.code.as_str()))
-                    .collect();
-                return (res, slots, 0);
-            }
-        }
+    // 1) 모든 이벤트가 서로 다른 칸에 들어가면 그대로 쓴다.
+    let mut used = [false; FINE_TICKS];
+    if evs
+        .iter()
+        .all(|e| !std::mem::replace(&mut used[tick_at(e.pos)], true))
+    {
+        let slots = evs.iter().map(|e| (tick_at(e.pos), e.code.as_str())).collect();
+        return (FINE_TICKS, slots, 0);
     }
 
-    // 2) 768에서도 겹치면(동시 노트 · 끝=다음 시작) 끝 마커를 먼저 고정하고,
+    // 2) 겹치면(동시 노트 · 끝=다음 시작) 끝 마커를 먼저 고정하고,
     //    나머지는 1/768 마디 이웃 빈 칸으로 민다. 홀드 시작은 뒤로만 민다.
     let rank = |k: SlotKind| match k {
         SlotKind::HoldEnd => 0,
@@ -280,13 +266,13 @@ fn resolve_line(events: &[GridEvent]) -> (usize, Vec<(usize, &str)>, usize) {
     order.sort_by(|a, b| {
         rank(a.kind)
             .cmp(&rank(b.kind))
-            .then(tick_at(a.pos, finest).cmp(&tick_at(b.pos, finest)))
+            .then(tick_at(a.pos).cmp(&tick_at(b.pos)))
     });
-    let mut taken = vec![false; finest];
+    let mut taken = vec![false; FINE_TICKS];
     let mut slots: Vec<(usize, &str)> = Vec::with_capacity(order.len());
     let mut lost = 0;
     for e in order {
-        let d = tick_at(e.pos, finest) as i64;
+        let d = tick_at(e.pos) as i64;
         let deltas: &[i64] = match e.kind {
             SlotKind::HoldEnd => &[0, -1, 1],
             SlotKind::HoldStart => &[0, 1],
@@ -297,7 +283,7 @@ fn resolve_line(events: &[GridEvent]) -> (usize, Vec<(usize, &str)>, usize) {
         let free = deltas
             .iter()
             .map(|o| d + o)
-            .find(|&t| t >= 0 && (t as usize) < finest && !taken[t as usize]);
+            .find(|&t| t >= 0 && (t as usize) < FINE_TICKS && !taken[t as usize]);
         match free {
             Some(t) => {
                 taken[t as usize] = true;
@@ -307,7 +293,7 @@ fn resolve_line(events: &[GridEvent]) -> (usize, Vec<(usize, &str)>, usize) {
         }
     }
     slots.sort_by_key(|s| s.0);
-    (finest, slots, lost)
+    (FINE_TICKS, slots, lost)
 }
 
 /// 출력 경고 문구 (UI 상태줄 / 추출 로그에 표시)
@@ -710,5 +696,60 @@ Version:Hard
         assert!(!out.text.contains("\n#WAV01 bad.wav"));
         assert!(out.text.contains("#BPM 120\n"));
         assert!(out.text.contains("#9999916:01\n"));
+    }
+
+    /// 렌더 결과 한 줄에서 채워진 칸의 (마디 안 위치) 목록
+    fn line_positions(line: &str) -> Vec<f64> {
+        let data = &line[7..];
+        let n = data.len() / 2;
+        (0..n)
+            .filter(|i| &data[i * 2..i * 2 + 2] != "00")
+            .map(|i| i as f64 / n as f64)
+            .collect()
+    }
+
+    #[test]
+    fn grid_rounds_off_grid_notes_to_768ths() {
+        // 5·7연음은 192분할로 놓으면 최대 1/384마디(BPM 120에서 5.2ms) 어긋난다
+        for div in [5usize, 7, 11] {
+            let mut grid = EventGrid::default();
+            for i in 0..div {
+                grid.place(i as f64 / div as f64, "11", "01", SlotKind::Tap);
+            }
+            let mut out = String::new();
+            assert_eq!(grid.render(&mut out), 0);
+            let got = line_positions(out.trim_end());
+            assert_eq!(got.len(), div, "{out}");
+            for (i, pos) in got.iter().enumerate() {
+                assert!(
+                    (pos - i as f64 / div as f64).abs() <= 0.5001 / 768.0,
+                    "1/{div} #{i}: {pos}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn grid_keeps_jittered_notes_on_the_192_grid() {
+        // 음원 시각에서 되돌린 위치의 작은 흔들림 때문에 줄이 768칸으로 늘어나지 않는다
+        let mut grid = EventGrid::default();
+        grid.place(0.25 + 0.0005, "11", "01", SlotKind::Tap);
+        grid.place(0.75 - 0.0005, "11", "01", SlotKind::Tap);
+        let mut out = String::new();
+        assert_eq!(grid.render(&mut out), 0);
+        assert_eq!(out.trim_end(), "#00011:00010001");
+    }
+
+    #[test]
+    fn grid_carries_only_near_measure_ends_to_the_next_measure() {
+        let mut grid = EventGrid::default();
+        grid.place(1.0 - 0.4 / 768.0, "11", "01", SlotKind::Tap);
+        grid.place(3.0 - 1.4 / 768.0, "11", "01", SlotKind::Tap);
+        let mut out = String::new();
+        assert_eq!(grid.render(&mut out), 0);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "#00111:01");
+        assert!(lines[1].starts_with("#00211:"), "{out}");
+        assert_eq!(line_positions(lines[1]), vec![767.0 / 768.0]);
     }
 }

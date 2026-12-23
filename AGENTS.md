@@ -17,7 +17,7 @@
 - **Rust 백엔드 (`src-tauri/src/`):**
   - `unity_bundle.rs`: `UnityFS` 스트리밍 로더(`open_assets_only`) 및 Unity 6 `SerializedFile` v22 파서 + `read_text_asset_direct` 바이너리 리더 (LZMA `<5B`/상한 512 MiB·LZ4 비율/상한·`info_at_end` 헤더 겹침 방지·`checked_add`/`try_reserve_exact`·TypeTree 깊이 128/음수 길이/`Array` 사전 개수 검증/0바이트 `Array` 가드)
   - `osu_parser.rs`: `osu file format v14` 단일 패스 헤더/타이밍/히트오브젝트 파서 (UTF-8 BOM 제거, `TitleUnicode`/`ArtistUnicode` 우선권 고정, 비유한/극소 `beat_len`(`MAX_BPM = 1_000_000.0`)·비유한 `x`/`time_ms`/`end_ms` 가드, `f64` 단계 레인 `1..=6` 클램핑)
-  - `bms_exporter.rs`: `#BMSEDITER_PROFILE unbeatable` 역변환기 (`16/11/12` 우측 Top/Mid/Low, `13/14/15` 좌측 Top/Mid/Low, `18` Flip/Center, `08` 변속, 192틱 GCD 축약; `#BMSEDITER_OFFSET`, 384/768 세분화, 헤더 개행/제어 문자 정제, 비유한 BPM/오프셋 및 마디 상한 `99_999` 가드)
+  - `bms_exporter.rs`: `#BMSEDITER_PROFILE unbeatable` 역변환기 (`16/11/12` 우측 Top/Mid/Low, `13/14/15` 좌측 Top/Mid/Low, `18` Flip/Center, `08` 변속, 768틱 GCD 축약; `#BMSEDITER_OFFSET`, 헤더 개행/제어 문자 정제, 비유한 BPM/오프셋 및 마디 상한 `99_999` 가드)
   - `fsb5.rs`: `.bank` 파일 4 MiB 청크 스트리밍 `FSB5` 인덱싱(`read_exact`로 short read 조기 중단 방지, 거짓 매직 OOM/오버플로 방지: `shdr_size >= num_samples * 8`, `MAX_FSB5_TABLE_BYTES = 64 MiB`, `data_off <= data_size`, `try_reserve_exact`) 및 `write_single_sample_fsb` 스트리밍 추출(단일 샘플 `.fsb` 재조립 시 이중 버퍼 할당 제거)
   - `scanner.rs`: `rayon` 병렬 스캔(`scan_library_with_warnings`로 번들/DLC 폴더 읽기/파싱 오류 노출, `sort_by_cached_key` 정렬 최적화)·일괄 추출(`TempFileGuard` RAII 임시 파일 정리, `flat_layout` 교차 곡 파일 충돌 방지, 포맷 사전 검증/중복 제거, 태그 삽입 실패 경고 기록), FFmpeg(`ogg`/`mp3`/`wav`/`flac`) 변환 및 `lofty` 태그 삽입
   - `lib.rs` / `models.rs`: Tauri IPC 커맨드 (`get_default_paths`, `load_library`, `load_song_detail`, `export_songs`, `save_text_file`, `open_folder`), 단일 `Mutex<LibraryState>` 원자적 재스캔 교체(`std::mem::take`로 응답 생성 시 `.osu` 원문 이중 복제 제거, 독점 락 `.unwrap()` 제거, `open_folder` 디렉터리 검증, 빈 경로 검증, ID 중복 제거, `IndexResponse.scanWarnings`) 및 단위/실측 테스트 18개
@@ -49,6 +49,14 @@ npx tauri build --no-bundle
 - **마디 첫머리의 동시 노트(2026-12-22):** 마디 첫 칸에는 앞(-1) 칸이 없어 세 개가 겹치면 하나를 잃었다(채보 1개). 단노트는 `0, +1, -1, +2, -2, +3, -3, +4` 순으로 빈 칸을 찾는다(한 순간에 같은 채널로 최대 5개까지 겹침).
 - **채보 판별(2026-12-22):** 채보인지는 본문 전체에서 `[HitObjects]`를 찾아 판단한다. 141개 채보는 `osu file format` 줄 없이 `//output from TaroNuke's unity editor`로 시작하고 `[HitObjects]`가 1600바이트 뒤에도 있다. **실패했던 방법:** 앞 512바이트만 보던 예전 코드는 59개 채보(Waiting, NO SIGNAL 등)를 경고 없이 빠뜨렸다.
 - **오프셋 한계(2026-12-22):** 에디터가 ±60000ms로 자르므로 여기서 먼저 자르고 경고한다(닷넷판과 같음).
+
+## 노트를 놓는 격자 (2026-12-23)
+
+- 노트와 BPM 변경은 한 마디 **768분할**에 반올림해 놓고, 줄 길이는 최대공약수로 줄인다(`src-tauri/src/bms_exporter.rs`의 `fine_tick`). 닷넷판 `BmsEventGrid.BasePos`와 같은 규칙이며, 두 판을 함께 고친다.
+- 예전에는 192분할에 먼저 반올림하고 칸이 겹칠 때만 768분할을 썼다. 그래서 5·7연음처럼 격자 밖에 놓인 노트가 최대 1/384마디(BPM 120에서 5.2ms) 어긋났다. **192분할로 되돌리지 말 것.**
+- 전체 836개 채보를 모드 파서로 다시 읽은 비교: 3ms 넘게 어긋난 노트 315 → 0개(28개 채보 → 0개, 최대 2.49ms). 합쳐진 208개는 장난 채보 `ambush unwinnable`에서 한 순간에 8개 넘게 겹친 `Brawl`이다. **변속·스윙이 들어간 채보는 다시 뽑는 편이 좋다.**
+- 두 판 비교(2026-12-23): 829개 채보 중 827개가 두 판에서 완전히 같다. 나머지는 이웃 칸 하나와 `ambush unwinnable`이다.
+- 테스트: `grid_*` 포함 `cargo test --lib` 42개 통과.
 
 ## 곡 목록과 자켓 (2026-12-23)
 
