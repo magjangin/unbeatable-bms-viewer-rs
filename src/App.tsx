@@ -21,6 +21,18 @@ import type {
 } from "./types";
 
 const AUDIO_FORMATS = ["ogg", "mp3", "wav", "flac"] as const;
+const RESERVED_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3])$/i;
+
+function sanitizeSaveName(raw: string): string {
+  let s = raw.replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, "_").trim().replace(/[. ]+$/, "");
+  if (!s) return "chart";
+  const dot = s.indexOf(".");
+  const stem = (dot === -1 ? s : s.slice(0, dot)).trimEnd();
+  if (RESERVED_DEVICE_RE.test(stem)) {
+    s = dot === -1 ? `${s}_` : `${s.slice(0, dot)}_${s.slice(dot)}`;
+  }
+  return s;
+}
 
 export default function App() {
   const [gamePath, setGamePath] = useState("");
@@ -117,6 +129,8 @@ export default function App() {
       return;
     }
     let cancelled = false;
+    setDetail(null);
+    setSelectedChartIdx(0);
     setLoadingDetail(true);
     void (async () => {
       try {
@@ -246,7 +260,7 @@ export default function App() {
     try {
       const picked = await save({
         title: isOsu ? "원본 .osu 저장" : "BMS 파일 저장",
-        defaultPath: `${detail.id}_${currentChart.difficulty}.${ext}`,
+        defaultPath: `${sanitizeSaveName(`${detail.id}_${currentChart.difficulty}`)}.${ext}`,
         filters: [{ name: isOsu ? "osu Beatmap" : "BMS Chart", extensions: [ext] }],
       });
       if (!picked) return;
@@ -270,8 +284,8 @@ export default function App() {
       setStatusNote("출력 폴더를 먼저 지정해 주세요.");
       return;
     }
-    if (formats.length === 0 && !includeBms && !includeRawOsu) {
-      setStatusNote("추출할 항목(음원 포맷, .bms, .osu)을 하나 이상 선택해 주세요.");
+    if (formats.length === 0 && !includeBms && !includeRawOsu && !includeCover) {
+      setStatusNote("추출할 항목(음원 포맷, .bms, .osu, 커버)을 하나 이상 선택해 주세요.");
       return;
     }
     setExporting(true);
@@ -405,7 +419,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="song-list">
+          <div className="song-list" role="listbox" aria-label="곡 목록">
             {filteredSongs.map((s) => (
               <SongRow
                 key={s.id}

@@ -56,7 +56,10 @@ struct Source {
 
 impl Source {
     fn read_raw(&mut self, offset: u64, size: usize) -> Result<Vec<u8>, String> {
-        let mut out = vec![0; size];
+        let mut out = Vec::new();
+        out.try_reserve_exact(size)
+            .map_err(|_| "파일 읽기에 필요한 메모리가 모자랍니다.".to_string())?;
+        out.resize(size, 0);
         self.file
             .seek(SeekFrom::Start(offset))
             .and_then(|_| self.file.read_exact(&mut out))
@@ -128,7 +131,9 @@ fn unpack(packed: &[u8], size: usize, kind: u32) -> Result<Vec<u8>, String> {
         0 => packed.to_vec(),
         1 => {
             // 크기 정보가 없는 LZMA 자료라 풀린 크기를 따로 알려 준다.
-            let mut out = Vec::with_capacity(size);
+            let mut out = Vec::new();
+            out.try_reserve_exact(size)
+                .map_err(|_| "번들 조각을 풀 메모리가 모자랍니다.".to_string())?;
             let options = lzma_rs::decompress::Options {
                 unpacked_size: lzma_rs::decompress::UnpackedSize::UseProvided(Some(size as u64)),
                 ..Default::default()
@@ -504,7 +509,11 @@ fn read_directory(head: &[u8], source: &mut Source) -> Result<Vec<Entry>, String
     } else {
         header_end
     };
-    if info_at + packed_size as u64 > source.len {
+    if (packed_size as u64) > MAX_READ
+        || info_at
+            .checked_add(packed_size as u64)
+            .is_none_or(|end| end > source.len)
+    {
         return Err("번들이 잘렸습니다.".into());
     }
     let info = unpack(&source.read_raw(info_at, packed_size)?, size, flags & 0x3F)?;
@@ -512,7 +521,9 @@ fn read_directory(head: &[u8], source: &mut Source) -> Result<Vec<Entry>, String
     let mut packed_at = if at_end {
         header_end
     } else {
-        header_end + packed_size as u64
+        header_end
+            .checked_add(packed_size as u64)
+            .ok_or("번들이 잘렸습니다.")?
     };
     if flags & 0x200 != 0 {
         packed_at = packed_at.next_multiple_of(16);
@@ -530,8 +541,12 @@ fn read_directory(head: &[u8], source: &mut Source) -> Result<Vec<Entry>, String
             packed_size: packed_size as usize,
             kind: (flags & 0x3F) as u32,
         });
-        at += size as u64;
-        packed_at += packed_size as u64;
+        at = at
+            .checked_add(size as u64)
+            .ok_or("번들 크기가 넘쳤습니다.")?;
+        packed_at = packed_at
+            .checked_add(packed_size as u64)
+            .ok_or("번들 크기가 넘쳤습니다.")?;
     }
     if packed_at > source.len || blocks.is_empty() {
         return Err("번들이 잘렸습니다.".into());
@@ -578,7 +593,9 @@ impl Header {
             r.skip(8)?;
         }
         let start = r.position();
-        let end = start as u64 + metadata;
+        let end = (start as u64)
+            .checked_add(metadata)
+            .ok_or("에셋 파일의 목차가 너무 큽니다.")?;
         if end > MAX_READ {
             return Err("에셋 파일의 목차가 너무 큽니다.".into());
         }
@@ -615,9 +632,13 @@ impl Header {
             let class = *classes
                 .get(kind)
                 .ok_or("오브젝트의 형식 번호가 이상합니다.")?;
+            let abs_start = self
+                .data
+                .checked_add(start)
+                .ok_or("오브젝트 위치가 넘쳤습니다.")?;
             objects.push(Object {
                 id,
-                start: self.data + start,
+                start: abs_start,
                 size,
                 class,
                 kind,
@@ -1017,5 +1038,31 @@ mod tests {
         assert!(source.read(5, 4).is_err());
         drop(source);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn v22_object_offset_overflow_is_rejected() {
+        let mut data = Vec::new();
+        data.extend([0u8; 48]); // header placeholder (version 22)
+        data.extend(b"2022.3.0f1\0");
+        data.extend(0u32.to_le_bytes()); // target platform
+        data.push(0); // enable type tree = false
+        data.extend(1i32.to_le_bytes()); // type count
+        data.extend(28i32.to_le_bytes()); // class id
+        data.extend([0u8; 3]); // stripped + script type idx
+        data.extend([0u8; 16]); // type hash
+        data.extend(1i32.to_le_bytes()); // object count
+        data.resize(data.len().next_multiple_of(4), 0);
+        data.extend(1i64.to_le_bytes()); // path id
+        data.extend(10u64.to_le_bytes()); // byte start
+        data.extend(4u32.to_le_bytes()); // byte size
+        data.extend(0u32.to_le_bytes()); // type index
+        let header = Header {
+            version: 22,
+            start: 48,
+            end: data.len() as u64,
+            data: u64::MAX - 4,
+        };
+        assert!(header.read(&data, 0).is_err());
     }
 }

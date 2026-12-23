@@ -54,8 +54,22 @@ interface SongRowProps {
 export function SongRow({ id, row, selected, checked, onSelect, onCheck, badge }: SongRowProps) {
   const tip = [row.title, row.artist, row.info].filter(Boolean).join("\n");
   return (
-    <div className={`song-row ${selected ? "selected" : ""}`} title={tip} onClick={onSelect}>
-      <Jacket id={row.hasJacket ? id : null} />
+    <div
+      className={`song-row ${selected ? "selected" : ""}`}
+      role="option"
+      aria-selected={selected}
+      tabIndex={0}
+      title={tip}
+      onClick={onSelect}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onSelect();
+        }
+      }}
+    >
+      <Jacket key={row.hasJacket ? id : "none"} id={row.hasJacket ? id : null} />
       <div className="song-text">
         <div className="song-title">{row.title}</div>
         {row.artist && <div className="song-artist">{row.artist}</div>}
@@ -69,6 +83,7 @@ export function SongRow({ id, row, selected, checked, onSelect, onCheck, badge }
       <input
         type="checkbox"
         checked={checked}
+        aria-label={`${row.title} 추출 선택`}
         title="여러 곡을 한꺼번에 추출할 때 체크합니다."
         onClick={(e) => e.stopPropagation()}
         onChange={onCheck}
