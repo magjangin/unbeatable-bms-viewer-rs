@@ -6,6 +6,7 @@
 C#/.NET 10 + Avalonia로 만든 `unbeatable-bms-viewer`를 **Tauri v2 + Rust + React**로 옮긴 버전입니다.
 
 ## 주요 기능
+- 곡 목록: 게임 화면처럼 맨 왼쪽에 자켓이 보이고 제목·아티스트로 검색됩니다. 커버는 상세 화면에도 나오고 폴더째 추출에 `cover.png`로 들어갑니다.
 - 본편 `UNBEATABLE_Data\resources.assets`와 DLC 번들 `UNBEATABLE_Data\StreamingAssets\DLC\*.dlc`에서 공식 비트맵을 찾습니다. TypeTree가 없는 Unity 6 에셋도 직접 읽습니다.
 - `UNBEATABLE_Data\StreamingAssets\BGM.bank` / `Master.bank`(FMOD)에서 FSB5 샘플 목록을 읽고, 곡에 맞는 샘플을 단독 `.fsb`로 다시 묶어 FFmpeg로 변환합니다.
 - `osu file format v14` 비트맵을 읽어 노트 종류(`Default`, `Dodge`, `Setpiece`, `Hold`, `Double`, `Spam`, `Brawl`)를 가립니다.

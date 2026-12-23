@@ -33,7 +33,7 @@ Set-Location "H:\source\repos\unbeatable-bms-viewer-rs"
 npm install
 npm run build
 
-# Rust 단위 + 실게임 실측 테스트 (21 passed) 및 정적 점검
+# Rust 단위 + 실게임 실측 테스트 (39 passed) 및 정적 점검
 Set-Location "H:\source\repos\unbeatable-bms-viewer-rs\src-tauri"
 cargo test --release -- --nocapture
 cargo clippy --all-targets
@@ -43,9 +43,24 @@ Set-Location "H:\source\repos\unbeatable-bms-viewer-rs"
 npx tauri build --no-bundle
 ```
 
-- **단일 실행 파일:** `H:\source\repos\unbeatable-bms-viewer-rs\src-tauri\target\release\unbeatable-bms-viewer-rs.exe` (`11.28 MB` / `11,824,128 bytes`)
+- **단일 실행 파일:** `H:\source\repos\unbeatable-bms-viewer-rs\src-tauri\target\release\unbeatable-bms-viewer-rs.exe` (`11.64 MB` / `12,204,544 bytes`)
 - **식별자 / 제품명:** `com.hwayoungwang.unbeatable-bms-viewer-rs` / `UNBEATABLE BMS Viewer RS`
 
 - **마디 첫머리의 동시 노트(2026-12-22):** 마디 첫 칸에는 앞(-1) 칸이 없어 세 개가 겹치면 하나를 잃었다(채보 1개). 단노트는 `0, +1, -1, +2, -2, +3, -3, +4` 순으로 빈 칸을 찾는다(한 순간에 같은 채널로 최대 5개까지 겹침).
 - **채보 판별(2026-12-22):** 채보인지는 본문 전체에서 `[HitObjects]`를 찾아 판단한다. 141개 채보는 `osu file format` 줄 없이 `//output from TaroNuke's unity editor`로 시작하고 `[HitObjects]`가 1600바이트 뒤에도 있다. **실패했던 방법:** 앞 512바이트만 보던 예전 코드는 59개 채보(Waiting, NO SIGNAL 등)를 경고 없이 빠뜨렸다.
 - **오프셋 한계(2026-12-22):** 에디터가 ±60000ms로 자르므로 여기서 먼저 자르고 경고한다(닷넷판과 같음).
+
+## 곡 목록과 자켓 (2026-12-23)
+
+- 왼쪽 목록은 리듬게임 곡 목록처럼 **맨 왼쪽에 자켓**이 온다. 자켓을 빼거나 글자만 있는 목록으로 되돌리지 말 것(사용자 요청). 닷넷판 `unbeatable-bms-viewer`도 같은 모양이다.
+- 자켓 출처: 곡 표가 가리키는 Sprite. 본편은 `resources.assets`의 `BeatmapIndex`, DLC는 각 `.dlc`의 `DlcSongIndex`이고 곡 한 개의 칸 순서가 같다(`covers.rs`). 비트맵 TextAsset의 PathId로 곡과 짝을 짓는다. 이야기에서만 나오는 26곡은 자켓이 없다.
+- 제목 출처: 비트맵 머리말의 제목·아티스트(전과 같음).
+- 상세 화면에도 커버가 나오고 폴더째 추출에 `cover.png`가 들어간다(전에는 커버를 아예 읽지 않았다).
+- 화면에 보이는 제목·아티스트는 목록과 상세 제목에만 쓴다. BMS의 `#TITLE`과 추출 폴더 이름은 전과 같다.
+- `src-tauri/src/jackets/`, `src/SongRow.tsx`, `src/song-row.css`는 `-rs` 뷰어 8곳이 함께 쓰는 같은 파일이다. **한 곳만 고치지 말 것.** 게임마다 다른 것은 자켓 위치(`JacketRef`)와 제목(`ListRow`)을 정하는 부분뿐이다.
+- 읽는 방식: 줄은 가상 목록이 아니라 `<img loading="lazy">`로 그린다. 보이는 줄의 그림을 `http://jacket.localhost/<곡 ID>`로 요청하면 `jackets::serve`가 작업자 2개로 읽는다. 방금 보인 것이 먼저고, 한 파일은 한 작업자만 연다. 번들은 풀지 않고 필요한 조각만 읽는다.
+- 줄인 그림(짧은 변 112px PNG)은 `%LOCALAPPDATA%\hwa-bms-viewer-rs\jackets\unbeatable`에 남아 다음 실행 때 바로 나온다. 게임 파일의 크기나 수정 시각이 바뀌면 새로 읽고, 4000장을 넘으면 오래된 것부터 지운다. 폴더를 통째로 지워도 된다.
+- 화면 배치: `.workspace`의 오른쪽 칸은 `minmax(0, 1fr)`이다. `1fr`로 두면 긴 BMS 줄이 칸을 창보다 넓게 밀어내 추출·복사·저장 버튼이 잘린다(DEFLATE에서 실제로 잘려 있었다).
+- 자켓을 읽지 못하면 ♪ 칸으로 두고 목록·변환·추출은 그대로 돌아간다.
+- 확인: 단위 시험 39개. 실제 게임 자료로 모든 곡의 제목·아티스트·자켓을 읽어 닷넷판과 대조했고, 앱을 띄워 목록·선택·체크·중간으로 바로 내리기를 확인했다.
+  - 모든 곡 표로 뽑기: `$env:JACKET_ROWS="C:\경로\rows.tsv"; cargo test --release --lib -- --nocapture`

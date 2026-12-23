@@ -1,3 +1,5 @@
+import type { ListRow } from "./SongRow";
+
 export interface SongEntry {
   id: string;
   title: string;
@@ -8,6 +10,7 @@ export interface SongEntry {
   difficulties: string[];
   hasAudio: boolean;
   matchedAudioName: string | null;
+  row: ListRow;
 }
 
 export interface IndexResponse {

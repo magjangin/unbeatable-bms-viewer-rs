@@ -13,7 +13,9 @@ use lofty::tag::{Tag, TagType};
 use rayon::prelude::*;
 
 use crate::bms_exporter;
+use crate::covers;
 use crate::fsb5::{self, FsbSampleRef};
+use crate::jackets::{self, ListRow};
 use crate::models::{
     ChartSlot, ExtractBatchResult, ExtractOptions, ParsedChart, SongEntry, SongExportResult,
 };
@@ -344,13 +346,23 @@ pub fn scan_library_with_warnings(
         }
     }
 
-    // 차트 스캔과 FSB5 뱅크 인덱싱을 병렬 실행
-    let (per_file_results, audio_samples) = rayon::join(
+    // 차트 스캔, 자켓 짝 찾기, FSB5 뱅크 인덱싱을 병렬 실행
+    let ((per_file_results, covers), audio_samples) = rayon::join(
         || {
-            targets
-                .par_iter()
-                .map(|(p, is_bun, grp)| scan_assets_file(p, *is_bun, grp))
-                .collect::<Vec<_>>()
+            rayon::join(
+                || {
+                    targets
+                        .par_iter()
+                        .map(|(p, is_bun, grp)| scan_assets_file(p, *is_bun, grp))
+                        .collect::<Vec<_>>()
+                },
+                || {
+                    targets
+                        .par_iter()
+                        .map(|(p, _, _)| (p.to_string_lossy().into_owned(), covers::read(p)))
+                        .collect::<Vec<_>>()
+                },
+            )
         },
         || fsb5::index_game_banks(game_root),
     );
@@ -419,8 +431,10 @@ pub fn scan_library_with_warnings(
             has_audio,
             matched_audio_name,
             charts: slots,
+            row: ListRow::default(),
         });
     }
+    covers::apply(&mut songs, covers);
 
     songs.sort_by_cached_key(|a| a.title.to_lowercase());
 
@@ -636,6 +650,19 @@ fn export_single_song(
                 Ok(()) => exported_files.push(osu_path.to_string_lossy().to_string()),
                 Err(e) => warnings.push(format!("원본 .osu 저장 실패 ({}): {e}", slot.difficulty)),
             }
+        }
+    }
+
+    // 3. 자켓 저장
+    if let Some(jacket) = song.row.jacket.as_ref().filter(|_| options.include_cover) {
+        let stem = if options.flat_layout { format!("{prefix}cover") } else { "cover".to_string() };
+        let cover_path = reserve_unique_path(&dir, &stem, "png", flat_used_paths);
+        let saved = jackets::full_png(jacket)
+            .and_then(|png| png.ok_or_else(|| "게임 자료에 그림이 없습니다.".to_string()))
+            .and_then(|png| fs::write(&cover_path, png).map_err(|e| e.to_string()));
+        match saved {
+            Ok(()) => exported_files.push(cover_path.to_string_lossy().to_string()),
+            Err(e) => warnings.push(format!("커버 저장 실패: {e}")),
         }
     }
 

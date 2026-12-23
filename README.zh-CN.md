@@ -8,6 +8,7 @@
 本项目是将基于 C#/.NET 10 + Avalonia 开发的 `unbeatable-bms-viewer` 移植到 **Tauri v2 + Rust + React** 的版本。
 
 ## 主要功能
+- 曲目列表：像游戏里一样在最左侧显示封面，可按曲名、艺术家搜索。封面也显示在详情中，并在整个文件夹导出时保存为 `cover.png`。
 - 从本篇的 `UNBEATABLE_Data\resources.assets` 和 DLC 资源包 `UNBEATABLE_Data\StreamingAssets\DLC\*.dlc` 中查找官方谱面（beatmap）。没有 TypeTree 的 Unity 6 资源也能直接读取。
 - 从 `UNBEATABLE_Data\StreamingAssets\BGM.bank` / `Master.bank`（FMOD）读取 FSB5 采样列表，将与曲目对应的采样重新打包为独立的 `.fsb`，再用 FFmpeg 转换。
 - 读取 `osu file format v14` 谱面，区分音符类型（`Default`、`Dodge`、`Setpiece`、`Hold`、`Double`、`Spam`、`Brawl`）。

@@ -12,6 +12,7 @@ import {
   Save,
   Search,
 } from "lucide-react";
+import { fullTitle, SongRow } from "./SongRow";
 import type {
   ExtractBatchResult,
   ExtractOptions,
@@ -43,6 +44,7 @@ export default function App() {
   const [formats, setFormats] = useState<string[]>(["ogg"]);
   const [includeBms, setIncludeBms] = useState(true);
   const [includeRawOsu, setIncludeRawOsu] = useState(false);
+  const [includeCover, setIncludeCover] = useState(true);
   const [embedTags, setEmbedTags] = useState(true);
   const [flatLayout, setFlatLayout] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -280,7 +282,7 @@ export default function App() {
         formats,
         includeBms,
         includeRawOsu,
-        includeCover: false,
+        includeCover,
         embedTags,
         flatLayout,
       };
@@ -404,39 +406,20 @@ export default function App() {
           </div>
 
           <div className="song-list">
-            {filteredSongs.map((song) => {
-              const isSelected = song.id === selectedId;
-              const isChecked = checkedIds.has(song.id);
-              return (
-                <div
-                  key={song.id}
-                  className={`song-row ${isSelected ? "selected" : ""}`}
-                  onClick={() => setSelectedId(song.id)}
-                >
-                  <input
-                    type="checkbox"
-                    className="song-check"
-                    checked={isChecked}
-                    onClick={(e) => e.stopPropagation()}
-                    onChange={() => toggleCheck(song.id)}
-                  />
-                  <div className="song-meta">
-                    <div className="song-title">{song.title}</div>
-                    <div className="song-sub">
-                      {song.artist || "(아티스트 미표기)"}
-                      {song.audioKey ? ` · ${song.audioKey}` : ""}
-                    </div>
-                  </div>
-                  <div className="song-badges">
-                    {song.sourceGroup !== "본편" && (
-                      <span className="badge badge-dlc">DLC</span>
-                    )}
-                    {song.hasAudio && <span className="badge badge-audio">BGM</span>}
-                    <span className="badge badge-count">{song.chartCount}</span>
-                  </div>
-                </div>
-              );
-            })}
+            {filteredSongs.map((s) => (
+              <SongRow
+                key={s.id}
+                id={s.id}
+                row={s.row}
+                selected={selectedId === s.id}
+                checked={checkedIds.has(s.id)}
+                onSelect={() => setSelectedId(s.id)}
+                onCheck={() => toggleCheck(s.id)}
+                badge={
+                  s.sourceGroup !== "본편" && <span className="badge badge-dlc">DLC</span>
+                }
+              />
+            ))}
             {filteredSongs.length === 0 && (
               <div className="empty-state">표시할 곡이 없습니다.</div>
             )}
@@ -455,11 +438,19 @@ export default function App() {
           {detail ? (
             <>
               <div className="detail-header">
-                <div>
-                  <div className="detail-title">{detail.title}</div>
+                <div className="cover-box">
+                  {detail.coverDataUrl ? (
+                    <img src={detail.coverDataUrl} alt={detail.title} />
+                  ) : (
+                    <span>커버 없음</span>
+                  )}
+                </div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div className="detail-title">
+                    {detail.artist ? `${detail.title} - ${detail.artist}` : detail.title}
+                  </div>
                   <div className="detail-sub">
-                    {detail.artist || "Unknown Artist"} · AudioKey:{" "}
-                    <code>{detail.audioKey || "-"}</code>
+                    AudioKey: <code>{detail.audioKey || "-"}</code>
                     {detail.matchedAudioName
                       ? ` · FSB5: ${detail.matchedAudioName}`
                       : " · FSB5 미매칭"}
@@ -615,6 +606,14 @@ export default function App() {
                           onChange={(e) => setIncludeRawOsu(e.target.checked)}
                         />
                         원본 .osu 포함
+                      </label>
+                      <label className="checkbox-label">
+                        <input
+                          type="checkbox"
+                          checked={includeCover}
+                          onChange={(e) => setIncludeCover(e.target.checked)}
+                        />
+                        커버 이미지 포함
                       </label>
                       <label className="checkbox-label">
                         <input

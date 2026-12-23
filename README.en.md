@@ -8,6 +8,7 @@ A standalone viewer for **UNBEATABLE** that extracts BMS and BGM.
 It is a port of `unbeatable-bms-viewer` (built with C#/.NET 10 + Avalonia) to **Tauri v2 + Rust + React**.
 
 ## Features
+- Song list: jackets on the left like the in-game list, with title and artist; the cover is also shown in the detail view and saved as `cover.png` when extracting a folder
 - Finds the official beatmaps in the main game's `UNBEATABLE_Data\resources.assets` and the DLC bundles `UNBEATABLE_Data\StreamingAssets\DLC\*.dlc`. It also reads Unity 6 assets that have no TypeTree directly.
 - Reads the FSB5 sample lists from `UNBEATABLE_Data\StreamingAssets\BGM.bank` / `Master.bank` (FMOD), repacks the sample that matches each song into a standalone `.fsb`, and converts it with FFmpeg.
 - Reads `osu file format v14` beatmaps and identifies the note types (`Default`, `Dodge`, `Setpiece`, `Hold`, `Double`, `Spam`, `Brawl`).

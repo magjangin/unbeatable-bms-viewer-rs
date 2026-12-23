@@ -1,5 +1,7 @@
 mod bms_exporter;
+mod covers;
 mod fsb5;
+mod jackets;
 mod models;
 mod osu_parser;
 mod scanner;
@@ -12,7 +14,8 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use tauri::State;
+use base64::Engine;
+use tauri::{Manager, State};
 
 use fsb5::FsbSampleRef;
 use models::{
@@ -115,6 +118,11 @@ async fn load_song_detail(
 
     tauri::async_runtime::spawn_blocking(move || {
         let started = Instant::now();
+        let cover_data_url = song.row.jacket.as_ref().and_then(|jacket| {
+            let png = jackets::full_png(jacket).ok()??;
+            let text = base64::engine::general_purpose::STANDARD.encode(png);
+            Some(format!("data:image/png;base64,{text}"))
+        });
         let mut charts = Vec::with_capacity(song.charts.len());
 
         for slot in &song.charts {
@@ -146,7 +154,7 @@ async fn load_song_detail(
             audio_key: song.audio_key,
             has_audio: song.has_audio,
             matched_audio_name: song.matched_audio_name,
-            cover_data_url: None,
+            cover_data_url,
             charts,
             load_ms: started.elapsed().as_millis(),
         })
@@ -230,6 +238,16 @@ pub fn run() {
                 songs_by_id: HashMap::new(),
                 audio_samples: Arc::new(Vec::new()),
             }),
+        })
+        .register_asynchronous_uri_scheme_protocol(jackets::SCHEME, {
+            let loader = jackets::JacketLoader::new("unbeatable");
+            move |context, request, responder| {
+                let state = context.app_handle().state::<AppState>();
+                jackets::serve(&loader, &request, responder, |id| {
+                    let songs = &state.library.lock().ok()?.songs_by_id;
+                    songs.get(id)?.row.jacket.clone()
+                });
+            }
         })
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![

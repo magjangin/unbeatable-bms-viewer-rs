@@ -8,6 +8,7 @@
 C#/.NET 10 + Avalonia で作られた `unbeatable-bms-viewer` を **Tauri v2 + Rust + React** に移植したバージョンです。
 
 ## 主な機能
+- 曲リスト：ゲーム画面のように左端にジャケットを表示し、曲名・アーティストで検索できます。ジャケットは詳細画面にも表示され、フォルダーごとの抽出では `cover.png` として保存されます。
 - 本編の `UNBEATABLE_Data\resources.assets` と DLC バンドル `UNBEATABLE_Data\StreamingAssets\DLC\*.dlc` から公式ビートマップを探します。TypeTree のない Unity 6 アセットも直接読み込みます。
 - `UNBEATABLE_Data\StreamingAssets\BGM.bank` / `Master.bank`（FMOD）から FSB5 サンプルの一覧を読み込み、楽曲に合うサンプルを単独の `.fsb` にまとめ直して FFmpeg で変換します。
 - `osu file format v14` ビートマップを読み込み、ノーツの種類（`Default`、`Dodge`、`Setpiece`、`Hold`、`Double`、`Spam`、`Brawl`）を判別します。
