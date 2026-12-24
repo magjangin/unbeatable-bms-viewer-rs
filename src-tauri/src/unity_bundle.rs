@@ -784,6 +784,18 @@ impl<'a> SerializedFile<'a> {
         Ok((name, script))
     }
 
+    /// TextAsset 본문을 복사하지 않고 돌려준다. 오디오 뱅크처럼 글이 아닌 큰 자료(수십 MB)를 읽을 때 쓴다.
+    pub fn text_asset_slice(&self, obj: &ObjectInfo) -> Option<&'a [u8]> {
+        let data: &'a [u8] = self.data;
+        let slice = data.get(obj.byte_start..obj.byte_start.checked_add(obj.byte_size)?)?;
+        let mut r = BinReader::new(slice, self.big_endian);
+        let name_len = usize::try_from(r.read_i32().ok()?).ok()?;
+        r.read_bytes(name_len).ok()?;
+        r.align4();
+        let len = usize::try_from(r.read_i32().ok()?).ok()?;
+        r.read_bytes(len).ok()
+    }
+
     /// TypeTree 우선, 실패 시 직접 바이너리 리더로 TextAsset 읽기
     pub fn read_text_asset(&self, obj: &ObjectInfo) -> Result<(String, Vec<u8>), String> {
         if let Ok(val) = self.read_object(obj) {

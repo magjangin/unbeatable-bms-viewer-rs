@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,8 +14,8 @@ use lofty::tag::{Tag, TagType};
 use rayon::prelude::*;
 
 use crate::bms_exporter;
-use crate::covers;
-use crate::fsb5::{self, FsbSampleRef};
+use crate::covers::{self, TableSong};
+use crate::fsb5::{self, BankIndex, BankSource, FsbSampleRef};
 use crate::jackets::{self, ListRow};
 use crate::models::{
     ChartSlot, ExtractBatchResult, ExtractOptions, ParsedChart, SongEntry, SongExportResult,
@@ -164,12 +165,16 @@ fn difficulty_order(diff: &str) -> u32 {
     }
 }
 
+/// 파일 하나에서 찾은 채보, DLC에 든 음원, 경고
+type AssetScan = (Vec<(OsuHeader, ChartSlot)>, BankIndex, Vec<String>);
+
 fn scan_assets_file(
     path: &Path,
     is_bundle: bool,
     source_group: &str,
-) -> (Vec<(OsuHeader, ChartSlot)>, Vec<String>) {
+) -> AssetScan {
     let mut out = Vec::new();
+    let mut banks = BankIndex::default();
     let mut warnings = Vec::new();
     let file_str = path.to_string_lossy().to_string();
 
@@ -180,14 +185,14 @@ fn scan_assets_file(
                 let msg = format!("번들 열기 실패 ({}): {e}", path.display());
                 eprintln!("[unbeatable-bms-viewer-rs] {msg}");
                 warnings.push(msg);
-                return (out, warnings);
+                return (out, banks, warnings);
             }
         };
         let Some(entry) = bundle.main_assets_entry() else {
             let msg = format!("번들에 SerializedFile 엔트리가 없습니다 ({})", path.display());
             eprintln!("[unbeatable-bms-viewer-rs] {msg}");
             warnings.push(msg);
-            return (out, warnings);
+            return (out, banks, warnings);
         };
         let Some(bytes) = bundle.entry_bytes(entry) else {
             let msg = format!(
@@ -197,7 +202,7 @@ fn scan_assets_file(
             );
             eprintln!("[unbeatable-bms-viewer-rs] {msg}");
             warnings.push(msg);
-            return (out, warnings);
+            return (out, banks, warnings);
         };
         let sf = match SerializedFile::parse(bytes) {
             Ok(s) => s,
@@ -205,10 +210,19 @@ fn scan_assets_file(
                 let msg = format!("SerializedFile 파싱 실패 ({}): {e}", path.display());
                 eprintln!("[unbeatable-bms-viewer-rs] {msg}");
                 warnings.push(msg);
-                return (out, warnings);
+                return (out, banks, warnings);
             }
         };
         collect_osu_text_assets(&sf, &file_str, source_group, true, &mut out);
+        for info in sf.objects_of_class(CLASS_TEXT_ASSET) {
+            if let Some(bank) = sf.text_asset_slice(info).filter(|b| b.starts_with(b"RIFF")) {
+                let source = BankSource::Asset {
+                    bundle: path.to_path_buf(),
+                    path_id: info.path_id,
+                };
+                banks.extend(fsb5::index_bank(&mut Cursor::new(bank), bank.len() as u64, source));
+            }
+        }
     } else {
         let bytes = match fs::read(path) {
             Ok(b) => b,
@@ -216,7 +230,7 @@ fn scan_assets_file(
                 let msg = format!("에셋 파일 읽기 실패 ({}): {e}", path.display());
                 eprintln!("[unbeatable-bms-viewer-rs] {msg}");
                 warnings.push(msg);
-                return (out, warnings);
+                return (out, banks, warnings);
             }
         };
         let sf = match SerializedFile::parse(&bytes) {
@@ -225,13 +239,13 @@ fn scan_assets_file(
                 let msg = format!("SerializedFile 파싱 실패 ({}): {e}", path.display());
                 eprintln!("[unbeatable-bms-viewer-rs] {msg}");
                 warnings.push(msg);
-                return (out, warnings);
+                return (out, banks, warnings);
             }
         };
         collect_osu_text_assets(&sf, &file_str, source_group, false, &mut out);
     }
 
-    (out, warnings)
+    (out, banks, warnings)
 }
 
 /// 비트맵 텍스트인지 본문 전체에서 `[HitObjects]`를 찾아 판단한다. 게임에는 `osu file format` 줄 없이
@@ -251,6 +265,10 @@ fn collect_osu_text_assets(
     out: &mut Vec<(OsuHeader, ChartSlot)>,
 ) {
     for info in sf.objects_of_class(CLASS_TEXT_ASSET) {
+        // DLC 오디오 뱅크(수십 MB)를 글로 바꾸느라 시간을 쓰지 않는다.
+        if sf.text_asset_slice(info).is_some_and(|b| b.starts_with(b"RIFF")) {
+            continue;
+        }
         let Ok((name, bytes)) = sf.read_text_asset(info) else {
             continue;
         };
@@ -347,7 +365,7 @@ pub fn scan_library_with_warnings(
     }
 
     // 차트 스캔, 자켓 짝 찾기, FSB5 뱅크 인덱싱을 병렬 실행
-    let ((per_file_results, covers), audio_samples) = rayon::join(
+    let ((per_file_results, tables), mut audio) = rayon::join(
         || {
             rayon::join(
                 || {
@@ -369,8 +387,9 @@ pub fn scan_library_with_warnings(
 
     // 곡별 그룹핑 (Title 기준 대소문자 무시, 유니코드 지원)
     let mut grouped: HashMap<String, Vec<(OsuHeader, ChartSlot)>> = HashMap::new();
-    for (list, warns) in per_file_results {
+    for (list, banks, warns) in per_file_results {
         scan_warnings.extend(warns);
+        audio.extend(banks);
         for (header, slot) in list {
             let group_key = if header.title.trim().is_empty() {
                 slot.name.to_lowercase()
@@ -408,10 +427,6 @@ pub fn scan_library_with_warnings(
         let difficulties: Vec<String> = slots.iter().map(|s| s.difficulty.clone()).collect();
         let chart_count = slots.len();
 
-        let matched_audio_name =
-            fsb5::find_matching_sample(&audio_samples, &audio_key, &title).map(|s| s.name.clone());
-        let has_audio = matched_audio_name.is_some();
-
         let base_id = sanitize_file_name(&title);
         let mut id = base_id.clone();
         let mut dup = 2usize;
@@ -428,17 +443,74 @@ pub fn scan_library_with_warnings(
             source_group,
             chart_count,
             difficulties,
-            has_audio,
-            matched_audio_name,
+            has_audio: false,
+            matched_audio_name: None,
+            audio_sample: None,
+            audio_note: None,
             charts: slots,
             row: ListRow::default(),
         });
     }
-    covers::apply(&mut songs, covers);
+    covers::apply(&mut songs, &tables);
+    match_audio(&mut songs, &tables, &audio);
 
     songs.sort_by_cached_key(|a| a.title.to_lowercase());
 
-    Ok((songs, audio_samples, scan_warnings))
+    Ok((songs, audio.samples, scan_warnings))
+}
+
+/// 곡마다 음원을 정한다. 게임이 쓰는 오디오 테이블로 먼저 찾고, 표에 없는 몇 곡만 샘플 이름으로 찾는다.
+fn match_audio(songs: &mut [SongEntry], tables: &[(String, Vec<TableSong>)], audio: &BankIndex) {
+    let mut names: HashMap<(&str, i64), &str> = HashMap::new();
+    for (file, table) in tables {
+        for song in table {
+            for beatmap in &song.beatmaps {
+                names.entry((file, *beatmap)).or_insert(&song.name);
+            }
+        }
+    }
+    for song in songs {
+        // 한 제목에 게임 곡이 여럿이면 채보가 많은 것부터
+        let mut used: Vec<(&str, usize)> = Vec::new();
+        for chart in &song.charts {
+            if let Some(name) = names.get(&(chart.source_file.as_str(), chart.path_id)) {
+                match used.iter_mut().find(|(n, _)| n == name) {
+                    Some((_, count)) => *count += 1,
+                    None => used.push((name, 1)),
+                }
+            }
+        }
+        used.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        let found: Vec<(&str, usize, usize)> = used
+            .iter()
+            .filter_map(|&(name, count)| Some((name, count, audio.find(name)?)))
+            .collect();
+
+        if let Some(&(name, _, sample)) = found.first() {
+            let size = audio.samples[sample].data_size;
+            // 이야기용과 아케이드용처럼 같은 음원이 두 번 들어 있는 곡은 크기가 같다.
+            let others: Vec<_> = found
+                .iter()
+                .filter(|(_, _, other)| audio.samples[*other].data_size != size)
+                .collect();
+            if !others.is_empty() {
+                let count: usize = others.iter().map(|(_, count, _)| count).sum();
+                let names: Vec<&str> = others.iter().map(|(name, _, _)| *name).collect();
+                song.audio_note = Some(format!(
+                    "채보 {count}개는 다른 음원을 씁니다({})",
+                    names.join(", ")
+                ));
+            }
+            song.matched_audio_name = Some(format!("{} [{name}]", audio.samples[sample].name));
+            song.audio_sample = Some(sample);
+        } else if let Some(sample) =
+            fsb5::find_matching_sample(&audio.samples, &song.audio_key, &song.title)
+        {
+            song.matched_audio_name = Some(audio.samples[sample].name.clone());
+            song.audio_sample = Some(sample);
+        }
+        song.has_audio = song.audio_sample.is_some();
+    }
 }
 
 pub fn load_chart(song: &SongEntry, slot: &ChartSlot) -> ParsedChart {
@@ -581,8 +653,8 @@ fn export_single_song(
 
     // 1. 오디오 추출 (FSB5 스트리밍 추출 → FFmpeg 변환)
     if !valid_formats.is_empty() {
-        if let Some(sample) = fsb5::find_matching_sample(audio_samples, &song.audio_key, &song.title)
-        {
+        if let Some(sample) = song.audio_sample.and_then(|i| audio_samples.get(i)) {
+            warnings.extend(song.audio_note.clone());
             if let Some(ff) = ffmpeg {
                 let temp_guard = TempFileGuard(unique_temp_path("fsb"));
                 match fsb5::write_single_sample_fsb(sample, &temp_guard.0) {

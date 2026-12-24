@@ -365,9 +365,21 @@ Version: Hard
         );
 
         // FSB5 단일 샘플 추출 실측 검증
-        if let Some(fsb_ref) =
-            fsb5::find_matching_sample(&samples, &sample_song.audio_key, &sample_song.title)
-        {
+        // 게임 FMOD에 물어 확인한 짝(2026-12-24): 샘플 이름은 모두 "audio"라 오디오 테이블로만 가려진다.
+        assert!(matched_audio >= 150, "matched_audio={matched_audio}");
+        for (title, name) in [("Stolen", "audio [Stolen]"), ("HARM ASSAULT", "audio [HARM ASSAULT AC]")] {
+            let song = songs.iter().find(|s| s.title == title).expect(title);
+            assert_eq!(song.matched_audio_name.as_deref(), Some(name));
+        }
+        let dlc_song = songs
+            .iter()
+            .find(|s| s.source_group != "본편" && s.has_audio)
+            .expect("음원이 있는 DLC 곡이 없습니다.");
+        let dlc_fsb = fsb5::extract_single_sample_fsb(&samples[dlc_song.audio_sample.unwrap()])
+            .expect("DLC 음원 추출 실패");
+        assert!(dlc_fsb.starts_with(b"FSB5"));
+
+        if let Some(fsb_ref) = sample_song.audio_sample.map(|i| &samples[i]) {
             let single_fsb = fsb5::extract_single_sample_fsb(fsb_ref).expect("FSB5 추출 실패");
             assert!(single_fsb.starts_with(b"FSB5"));
             println!(

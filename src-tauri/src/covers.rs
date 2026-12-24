@@ -1,4 +1,4 @@
-//! 게임의 곡 표에서 비트맵(TextAsset)과 자켓(Sprite)의 짝을 읽는다. 본편은 `resources.assets`의 `BeatmapIndex`,
+//! 게임의 곡 표에서 비트맵(TextAsset)과 자켓(Sprite), 그리고 음원을 고르는 곡 이름의 짝을 읽는다. 본편은 `resources.assets`의 `BeatmapIndex`,
 //! DLC는 각 `.dlc` 번들의 `DlcSongIndex`이고 곡 한 개의 칸 순서는 같다(`Rhythm.BeatmapIndex.Song`).
 
 use std::collections::HashMap;
@@ -8,8 +8,18 @@ use crate::jackets::reader::Reader;
 use crate::jackets::{some_text, AssetFile, JacketRef, ListRow};
 use crate::models::SongEntry;
 
-/// 파일 하나의 (비트맵 PathId, 자켓 PathId) 목록
-pub fn read(path: &Path) -> Vec<(i64, i64)> {
+/// 게임 곡 표의 한 줄
+#[derive(Debug, PartialEq)]
+pub struct TableSong {
+    /// 게임 안의 곡 이름. 음원도 이 이름으로 고른다.
+    pub name: String,
+    pub beatmaps: Vec<i64>,
+    /// 자켓 PathId (없으면 0)
+    pub cover: i64,
+}
+
+/// 파일 하나의 곡 표
+pub fn read(path: &Path) -> Vec<TableSong> {
     let mut found = Vec::new();
     let result = AssetFile::open(path).and_then(|mut file| {
         file.read_behaviours(None, usize::MAX, |data| {
@@ -35,13 +45,12 @@ pub fn read(path: &Path) -> Vec<(i64, i64)> {
     found
 }
 
-/// 자켓이 있는 비트맵마다 (비트맵 PathId, 자켓 PathId)
-fn parse(data: &[u8]) -> Result<Vec<(i64, i64)>, String> {
+fn parse(data: &[u8]) -> Result<Vec<TableSong>, String> {
     let mut result = Vec::new();
     let mut r = Reader::new(data);
     r.text()?; // m_Name
     for _ in 0..r.count(4)? {
-        r.text()?; // name
+        let name = r.text()?;
         r.text()?; // stageScene
         r.skip(4)?; // forceStageScene
         let mut beatmaps = Vec::new();
@@ -58,26 +67,33 @@ fn parse(data: &[u8]) -> Result<Vec<(i64, i64)>, String> {
         r.skip(12 + 12 + 4)?; // hqVideo, lqVideo, videoStartTime
         r.text()?; // extraInfos
         r.text()?; // gameVersion
-        if file == 0 && cover != 0 {
-            result.extend(beatmaps.into_iter().map(|beatmap| (beatmap, cover)));
-        }
+        result.push(TableSong {
+            name,
+            beatmaps,
+            cover: if file == 0 { cover } else { 0 },
+        });
     }
     Ok(result)
 }
 
-/// 곡 목록에 보일 제목과 자켓을 채운다. `covers`는 파일마다 [`read`]로 읽은 짝이다.
-pub fn apply(songs: &mut [SongEntry], covers: Vec<(String, Vec<(i64, i64)>)>) {
-    let covers: HashMap<(String, i64), i64> = covers
-        .into_iter()
-        .flat_map(|(file, pairs)| {
-            pairs
-                .into_iter()
-                .map(move |(beatmap, cover)| ((file.clone(), beatmap), cover))
+/// 곡 목록에 보일 제목과 자켓을 채운다. `tables`는 파일마다 [`read`]로 읽은 곡 표다.
+pub fn apply(songs: &mut [SongEntry], tables: &[(String, Vec<TableSong>)]) {
+    let covers: HashMap<(&str, i64), i64> = tables
+        .iter()
+        .flat_map(|(file, table)| {
+            table
+                .iter()
+                .filter(|song| song.cover != 0)
+                .flat_map(move |song| {
+                    song.beatmaps
+                        .iter()
+                        .map(move |beatmap| ((file.as_str(), *beatmap), song.cover))
+                })
         })
         .collect();
     for song in songs {
         let jacket = song.charts.iter().find_map(|chart| {
-            let cover = covers.get(&(chart.source_file.clone(), chart.path_id))?;
+            let cover = covers.get(&(chart.source_file.as_str(), chart.path_id))?;
             Some(JacketRef::new(&chart.source_file, format!("#{cover}")))
         });
         song.row = ListRow {
@@ -123,7 +139,11 @@ mod tests {
         let bytes = song(bytes, &[(0, 11), (1, 12), (0, 13)], (0, 99));
         let bytes = song(bytes, &[(0, 21)], (0, 0));
         let bytes = song(bytes, &[(0, 31)], (2, 98)).0;
-        assert_eq!(parse(&bytes).unwrap(), [(11, 99), (13, 99)]);
+        let songs = parse(&bytes).unwrap();
+        let rows: Vec<_> = songs.iter().map(|s| (s.beatmaps.as_slice(), s.cover)).collect();
+        // 자켓이 없거나 다른 파일에 있어도 음원 짝은 쓰므로 곡은 남긴다.
+        assert_eq!(rows, [(&[11, 13][..], 99), (&[21][..], 0), (&[31][..], 0)]);
+        assert_eq!(songs[0].name, "Song");
         assert!(parse(&bytes[..bytes.len() - 4]).is_err());
     }
 

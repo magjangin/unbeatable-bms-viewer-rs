@@ -27,6 +27,12 @@ pub struct SongEntry {
     pub difficulties: Vec<String>,
     pub has_audio: bool,
     pub matched_audio_name: Option<String>,
+    /// 찾은 음원의 샘플 번호 (`BankIndex::samples`)
+    #[serde(skip)]
+    pub audio_sample: Option<usize>,
+    /// 같은 제목인데 다른 음원을 쓰는 채보가 있을 때의 안내
+    #[serde(skip)]
+    pub audio_note: Option<String>,
     #[serde(skip)]
     pub charts: Vec<ChartSlot>,
     /// 곡 목록에 보일 것

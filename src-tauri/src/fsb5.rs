@@ -1,18 +1,151 @@
+use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::unity_bundle::{SerializedFile, UnityBundle};
 
 /// FSB5 메타데이터(샘플 헤더 + 이름 테이블) 상한 (64 MiB, 거짓 매직 OOM 방지)
 const MAX_FSB5_TABLE_BYTES: usize = 64 * 1024 * 1024;
 /// 단일 FSB5 샘플 오디오 데이터 상한 (512 MiB)
 const MAX_FSB5_SAMPLE_BYTES: u64 = 512 * 1024 * 1024;
 
+/// 오디오 뱅크가 있는 곳
+#[derive(Debug, Clone)]
+pub enum BankSource {
+    File(PathBuf),
+    /// DLC 음원은 `.dlc` 번들 안의 TextAsset에 뱅크째로 들어 있다.
+    Asset { bundle: PathBuf, path_id: i64 },
+}
+
+/// 뱅크의 샘플과 오디오 테이블
+#[derive(Debug, Default)]
+pub struct BankIndex {
+    pub samples: Vec<FsbSampleRef>,
+    /// 게임 곡 이름의 해시 → `samples` 번호
+    keys: HashMap<u64, usize>,
+}
+
+impl BankIndex {
+    pub fn extend(&mut self, other: BankIndex) {
+        let base = self.samples.len();
+        self.samples.extend(other.samples);
+        for (key, sample) in other.keys {
+            self.keys.entry(key).or_insert(base + sample);
+        }
+    }
+
+    /// 게임 곡 이름(`Rhythm.BeatmapIndex.Song.name`)의 샘플 번호. 게임이 `getSoundInfo`로 찾는 것과 같다.
+    pub fn find(&self, name: &str) -> Option<usize> {
+        self.keys.get(&hash_key(name)).copied()
+    }
+}
+
+/// FMOD가 오디오 테이블에 쓰는 해시(Bob Jenkins lookup3의 hashlittle2). 대소문자를 가린다.
+pub fn hash_key(key: &str) -> u64 {
+    let mut rest = key.as_bytes();
+    let mut a = 0xDEAD_BEEF_u32.wrapping_add(rest.len() as u32);
+    let (mut b, mut c) = (a, a);
+    let word = |block: &[u8], at: usize| {
+        let mut bytes = [0u8; 4];
+        for (to, from) in bytes.iter_mut().zip(block.iter().skip(at)) {
+            *to = *from;
+        }
+        u32::from_le_bytes(bytes)
+    };
+    if !rest.is_empty() {
+        while rest.len() > 12 {
+            a = a.wrapping_add(word(rest, 0));
+            b = b.wrapping_add(word(rest, 4));
+            c = c.wrapping_add(word(rest, 8));
+            a = a.wrapping_sub(c) ^ c.rotate_left(4);
+            c = c.wrapping_add(b);
+            b = b.wrapping_sub(a) ^ a.rotate_left(6);
+            a = a.wrapping_add(c);
+            c = c.wrapping_sub(b) ^ b.rotate_left(8);
+            b = b.wrapping_add(a);
+            a = a.wrapping_sub(c) ^ c.rotate_left(16);
+            c = c.wrapping_add(b);
+            b = b.wrapping_sub(a) ^ a.rotate_left(19);
+            a = a.wrapping_add(c);
+            c = c.wrapping_sub(b) ^ b.rotate_left(4);
+            b = b.wrapping_add(a);
+            rest = &rest[12..];
+        }
+        a = a.wrapping_add(word(rest, 0));
+        b = b.wrapping_add(word(rest, 4));
+        c = c.wrapping_add(word(rest, 8));
+        c = (c ^ b).wrapping_sub(b.rotate_left(14));
+        a = (a ^ c).wrapping_sub(c.rotate_left(11));
+        b = (b ^ a).wrapping_sub(a.rotate_left(25));
+        c = (c ^ b).wrapping_sub(b.rotate_left(16));
+        a = (a ^ c).wrapping_sub(c.rotate_left(4));
+        b = (b ^ a).wrapping_sub(a.rotate_left(14));
+        c = (c ^ b).wrapping_sub(b.rotate_left(24));
+    }
+    u64::from(b) << 32 | u64::from(c)
+}
+
+/// 뱅크의 오디오 테이블(`STBL`)에서 (FSB5 위치, [(곡 이름 해시, 그 안의 샘플 번호)])를 읽는다.
+/// 샘플 이름은 65개가 똑같이 `audio`라서 이름만으로는 어느 곡인지 알 수 없다.
+fn read_sound_table<R: Read + Seek>(r: &mut R, len: u64) -> Option<(u64, Vec<(u64, usize)>)> {
+    let body = |r: &mut R, at: u64, size: u32| {
+        if size as usize > MAX_FSB5_TABLE_BYTES || at.checked_add(size.into())? > len {
+            return None;
+        }
+        r.seek(SeekFrom::Start(at)).ok()?;
+        let mut data = vec![0u8; size as usize];
+        r.read_exact(&mut data).ok()?;
+        Some(data)
+    };
+    let (mut banks, mut table) = (None, None);
+    let mut pos = 0u64;
+    while pos + 12 <= len && (banks.is_none() || table.is_none()) {
+        let head = body(r, pos, 12)?;
+        let (tag, size, kind) = (&head[..4], read_u32_le(&head, 4)?, &head[8..]);
+        if pos == 0 && (tag != b"RIFF" || kind != b"FEV ") {
+            return None;
+        }
+        if tag == b"RIFF" || (tag == b"LIST" && kind == b"PROJ") {
+            pos += 12; // 안쪽 조각을 이어서 본다
+            continue;
+        }
+        match tag {
+            b"SNDH" => banks = Some(body(r, pos + 8, size)?),
+            b"STBL" => table = Some(body(r, pos + 8, size)?),
+            _ => {}
+        }
+        pos += 8 + u64::from(size) + u64::from(size & 1);
+    }
+    let (banks, table) = (banks?, table?);
+
+    // STBL: u32 1, u32 음원 묶음 번호, u16 개수, u64 해시(오름차순), u16 개수, u24 샘플 번호
+    let bank = read_u32_le(&table, 4)? as usize;
+    let u16_at = |at: usize| Some(u16::from_le_bytes(table.get(at..at + 2)?.try_into().ok()?));
+    let count = usize::from(u16_at(8)?);
+    let numbers = 10 + count * 8 + 2;
+    if usize::from(u16_at(numbers - 2)?) != count {
+        return None;
+    }
+    // SNDH: u16 표시, u16 칸 크기(8), 묶음마다 u32 위치, u32 크기
+    let fsb = read_u32_le(&banks, bank.checked_mul(8)?.checked_add(4)?)?;
+    let keys = (0..count)
+        .map(|i| {
+            let n = table.get(numbers + i * 3..numbers + i * 3 + 3)?;
+            let sample = u32::from_le_bytes([n[0], n[1], n[2], 0]) as usize;
+            Some((read_u64_le(&table, 10 + i * 8)?, sample))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((fsb.into(), keys))
+}
+
 /// FMOD `.bank` 파일 내부 FSB5 컨테이너의 개별 샘플 인덱스
 #[derive(Debug, Clone)]
 pub struct FsbSampleRef {
     pub name: String,
     pub norm_name: String,
-    pub bank_path: PathBuf,
+    pub bank: Arc<BankSource>,
     pub header_bytes: Vec<u8>,        // 60 or 64 bytes (original FSB5 header)
     pub sample_header_bytes: Vec<u8>, // 8 bytes packed + chunk headers/data
     pub data_abs_offset: u64,
@@ -41,8 +174,8 @@ fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
 }
 
 /// `.bank` 파일에서 모든 FSB5 헤더/샘플 메타데이터만 빠르게 인덱싱 (오디오 데이터 본체는 읽지 않음)
-pub fn index_bank_file(bank_path: &Path) -> Vec<FsbSampleRef> {
-    let mut results = Vec::new();
+pub fn index_bank_file(bank_path: &Path) -> BankIndex {
+    let results = BankIndex::default();
     let mut file = match File::open(bank_path) {
         Ok(f) => f,
         Err(e) => {
@@ -63,7 +196,14 @@ pub fn index_bank_file(bank_path: &Path) -> Vec<FsbSampleRef> {
             return results;
         }
     };
-    let file_len = meta.len();
+    index_bank(&mut file, meta.len(), BankSource::File(bank_path.to_path_buf()))
+}
+
+/// 뱅크 하나의 샘플과 오디오 테이블을 읽는다.
+pub fn index_bank<R: Read + Seek>(file: &mut R, file_len: u64, source: BankSource) -> BankIndex {
+    let bank = Arc::new(source);
+    let mut results = BankIndex::default();
+    let mut starts = HashMap::new(); // FSB5 위치 → (첫 샘플 번호, 개수)
 
     // 4MB 청크 스트리밍으로 "FSB5" 매직 탐색 (데이터 영역은 건너뜀)
     const CHUNK_SIZE: usize = 4 * 1024 * 1024;
@@ -88,8 +228,9 @@ pub fn index_bank_file(bank_path: &Path) -> Vec<FsbSampleRef> {
         while i + 4 <= n {
             if &buf[i..i + 4] == b"FSB5" {
                 let fsb_abs = pos + i as u64;
-                if let Some((samples, total_fsb_len)) = parse_fsb5_at(&mut file, bank_path, fsb_abs, file_len) {
-                    results.extend(samples);
+                if let Some((samples, total_fsb_len)) = parse_fsb5_at(file, &bank, fsb_abs, file_len) {
+                    starts.insert(fsb_abs, (results.samples.len(), samples.len()));
+                    results.samples.extend(samples);
                     let next_pos = fsb_abs.saturating_add(total_fsb_len.max(4));
                     if next_pos > pos + n as u64 {
                         jumped_to = Some(next_pos);
@@ -113,12 +254,21 @@ pub fn index_bank_file(bank_path: &Path) -> Vec<FsbSampleRef> {
         }
     }
 
+    if let Some((fsb, keys)) = read_sound_table(file, file_len) {
+        if let Some(&(first, count)) = starts.get(&fsb) {
+            results.keys = keys
+                .into_iter()
+                .filter(|(_, sample)| *sample < count)
+                .map(|(key, sample)| (key, first + sample))
+                .collect();
+        }
+    }
     results
 }
 
-fn parse_fsb5_at(
-    file: &mut File,
-    bank_path: &Path,
+fn parse_fsb5_at<R: Read + Seek>(
+    file: &mut R,
+    bank: &Arc<BankSource>,
     fsb_abs: u64,
     file_len: u64,
 ) -> Option<(Vec<FsbSampleRef>, u64)> {
@@ -250,7 +400,7 @@ fn parse_fsb5_at(
         out.push(FsbSampleRef {
             name,
             norm_name,
-            bank_path: bank_path.to_path_buf(),
+            bank: bank.clone(),
             header_bytes: header_bytes.clone(),
             sample_header_bytes: sh_bytes.clone(),
             data_abs_offset,
@@ -261,10 +411,10 @@ fn parse_fsb5_at(
     Some((out, total_fsb_len))
 }
 
-/// 게임 `StreamingAssets`의 `BGM.bank` / `Master.bank`에서 모든 FSB5 샘플 인덱싱
-pub fn index_game_banks(game_root: &Path) -> Vec<FsbSampleRef> {
+/// 게임 `StreamingAssets`의 `BGM.bank` / `Master.bank`에서 모든 FSB5 샘플과 오디오 테이블 인덱싱
+pub fn index_game_banks(game_root: &Path) -> BankIndex {
     let sa_dir = game_root.join("UNBEATABLE_Data").join("StreamingAssets");
-    let mut all = Vec::new();
+    let mut all = BankIndex::default();
     for bank_name in ["BGM.bank", "Master.bank"] {
         let p = sa_dir.join(bank_name);
         if p.is_file() {
@@ -274,12 +424,8 @@ pub fn index_game_banks(game_root: &Path) -> Vec<FsbSampleRef> {
     all
 }
 
-/// 곡의 `audio_key` 및 `title`과 가장 잘 맞는 FSB5 샘플 매칭
-pub fn find_matching_sample<'a>(
-    samples: &'a [FsbSampleRef],
-    audio_key: &str,
-    title: &str,
-) -> Option<&'a FsbSampleRef> {
+/// 오디오 테이블에 없는 곡을 샘플 이름으로 찾는다. `audio_key` 및 `title`과 가장 잘 맞는 샘플의 번호를 돌려준다.
+pub fn find_matching_sample(samples: &[FsbSampleRef], audio_key: &str, title: &str) -> Option<usize> {
     let target_stem = Path::new(audio_key)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -295,33 +441,62 @@ pub fn find_matching_sample<'a>(
 
     // 1. 정확 일치 우선
     if !stem_norm.is_empty() {
-        if let Some(s) = samples.iter().find(|s| s.norm_name == stem_norm) {
-            return Some(s);
+        if let Some(i) = samples.iter().position(|s| s.norm_name == stem_norm) {
+            return Some(i);
         }
     }
     if title_norm.len() >= 3 {
-        if let Some(s) = samples.iter().find(|s| s.norm_name == title_norm) {
-            return Some(s);
+        if let Some(i) = samples.iter().position(|s| s.norm_name == title_norm) {
+            return Some(i);
         }
     }
 
     // 2. 부분 일치 (원본 UnbeatableScanner.cs 로직 동일)
-    for sample in samples {
-        if sample.norm_name.is_empty() {
-            continue;
-        }
-        if !stem_norm.is_empty() && sample.norm_name.contains(&stem_norm) {
-            return Some(sample);
-        }
-        if title_norm.len() >= 3 && sample.norm_name.contains(&title_norm) {
-            return Some(sample);
-        }
-    }
-    None
+    samples.iter().position(|sample| {
+        (!stem_norm.is_empty() && sample.norm_name.contains(&stem_norm))
+            || (title_norm.len() >= 3 && sample.norm_name.contains(&title_norm))
+    })
 }
 
-/// 단일 샘플 FSB5 헤더/샘플헤더를 조립하고 원본 `.bank` 파일을 샘플 데이터 오프셋으로 연다.
-fn prepare_single_sample_fsb(sample: &FsbSampleRef) -> Result<(File, Vec<u8>, Vec<u8>), String> {
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+fn open_bank(source: &BankSource) -> Result<(Box<dyn ReadSeek>, u64), String> {
+    match source {
+        BankSource::File(path) => {
+            let file = File::open(path)
+                .map_err(|e| format!("뱅크 파일 열기 실패 ({}): {e}", path.display()))?;
+            let len = file
+                .metadata()
+                .map_err(|e| format!("뱅크 메타데이터 실패: {e}"))?
+                .len();
+            Ok((Box::new(file), len))
+        }
+        BankSource::Asset { bundle, path_id } => {
+            let opened = UnityBundle::open_assets_only(bundle)?;
+            let bytes = opened
+                .main_assets_entry()
+                .and_then(|entry| opened.entry_bytes(entry))
+                .ok_or("DLC 번들에 에셋 파일이 없습니다.")?;
+            let file = SerializedFile::parse(bytes)?;
+            let bank = file
+                .objects
+                .iter()
+                .find(|o| o.path_id == *path_id)
+                .and_then(|o| file.text_asset_slice(o))
+                .ok_or("DLC 번들에서 오디오 뱅크를 찾지 못했습니다.")?
+                .to_vec();
+            let len = bank.len() as u64;
+            Ok((Box::new(Cursor::new(bank)), len))
+        }
+    }
+}
+
+/// 원본 뱅크(샘플 데이터 위치), FSB5 헤더, 샘플 헤더
+type SingleSample = (Box<dyn ReadSeek>, Vec<u8>, Vec<u8>);
+
+/// 단일 샘플 FSB5 헤더/샘플헤더를 조립하고 원본 뱅크를 샘플 데이터 오프셋으로 연다.
+fn prepare_single_sample_fsb(sample: &FsbSampleRef) -> Result<SingleSample, String> {
     if sample.data_size == 0 || sample.sample_header_bytes.len() < 8 {
         return Err("샘플 오디오 데이터가 비어 있습니다.".into());
     }
@@ -339,12 +514,7 @@ fn prepare_single_sample_fsb(sample: &FsbSampleRef) -> Result<(File, Vec<u8>, Ve
     let data_len_u32 = u32::try_from(sample.data_size)
         .map_err(|_| "FSB5 샘플 데이터 크기가 u32 범위를 초과했습니다.".to_string())?;
 
-    let mut file = File::open(&sample.bank_path)
-        .map_err(|e| format!("뱅크 파일 열기 실패 ({}): {e}", sample.bank_path.display()))?;
-    let file_len = file
-        .metadata()
-        .map_err(|e| format!("뱅크 메타데이터 실패: {e}"))?
-        .len();
+    let (mut file, file_len) = open_bank(&sample.bank)?;
     let sample_end = sample
         .data_abs_offset
         .checked_add(sample.data_size)
@@ -489,7 +659,7 @@ mod tests {
         bad[20..24].copy_from_slice(&0u32.to_le_bytes());
 
         let path = make_temp_bank("bad_shdr", &bad);
-        assert!(index_bank_file(&path).is_empty());
+        assert!(index_bank_file(&path).samples.is_empty());
         let _ = fs::remove_file(&path);
 
         // data_off > data_size
@@ -503,7 +673,7 @@ mod tests {
         bad_off[60..68].copy_from_slice(&(100u64 << 6).to_le_bytes());
 
         let path2 = make_temp_bank("bad_off", &bad_off);
-        assert!(index_bank_file(&path2).is_empty());
+        assert!(index_bank_file(&path2).samples.is_empty());
         let _ = fs::remove_file(&path2);
     }
 
@@ -514,7 +684,7 @@ mod tests {
         let bank_path = make_temp_bank("valid", &bank_bytes);
         let out_path = make_temp_bank("single_out", b"");
 
-        let samples = index_bank_file(&bank_path);
+        let samples = index_bank_file(&bank_path).samples;
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].name, "waiting_track");
 
@@ -531,5 +701,91 @@ mod tests {
 
         let _ = fs::remove_file(&bank_path);
         let _ = fs::remove_file(&out_path);
+    }
+
+    /// 게임의 Master.bank와 DLC 뱅크 표에 실제로 있는 값
+    #[test]
+    fn hash_key_matches_game_table() {
+        for (key, hash) in [
+            ("RETUNED AC", 0x35b8_8a73_068e_13e9),
+            ("Familiar", 0x2864_b364_3451_13cb),
+            ("NO SIGNAL postergirlxoxo VIP", 0x6271_1a22_7c81_f9a3),
+            ("ch4_dream1", 0x684a_12f9_9073_3f06),
+        ] {
+            assert_eq!(hash_key(key), hash, "{key}");
+        }
+    }
+
+    fn chunk(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = tag.to_vec();
+        out.extend((body.len() as u32).to_le_bytes());
+        out.extend(body);
+        out.resize(out.len().next_multiple_of(2), 0);
+        out
+    }
+
+    /// 이름이 모두 `audio`인 샘플 셋을 게임 곡 이름으로 가려낸다.
+    #[test]
+    fn sound_table_picks_sample_by_game_name() {
+        let mut fsb = b"FSB5".to_vec();
+        for v in [1u32, 3, 24, 18, 48] {
+            fsb.extend(v.to_le_bytes());
+        }
+        fsb.resize(60, 0);
+        for i in 0..3u64 {
+            fsb.extend((i << 6).to_le_bytes());
+        }
+        for _ in 0..3 {
+            fsb.extend(12u32.to_le_bytes());
+        }
+        fsb.extend(b"audio\0");
+        for i in 1..=3u8 {
+            fsb.extend([i; 16]);
+        }
+
+        let mut keys = [("apb", 2u32), ("Stolen", 0), ("brawl 2", 1)].map(|(k, n)| (hash_key(k), n));
+        keys.sort();
+        let mut table = [1u32.to_le_bytes(), 1u32.to_le_bytes()].concat();
+        table.extend(3u16.to_le_bytes());
+        table.extend(keys.iter().flat_map(|k| k.0.to_le_bytes()));
+        table.extend(3u16.to_le_bytes());
+        table.extend(keys.iter().flat_map(|k| k.1.to_le_bytes()[..3].to_vec()));
+        table.extend([4, 0, 0, 0]);
+
+        let build = |offset: u32| {
+            let mut banks = vec![5, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            banks.extend(offset.to_le_bytes());
+            banks.extend((fsb.len() as u32).to_le_bytes());
+            let proj = [
+                b"PROJ".to_vec(),
+                chunk(b"LIST", b"EVTSjunk123"),
+                chunk(b"SNDH", &banks),
+                chunk(b"STBL", &table),
+            ];
+            let body = [
+                b"FEV ".to_vec(),
+                chunk(b"FMT ", &[0; 8]),
+                chunk(b"LIST", &proj.concat()),
+                chunk(b"SND ", &[&[0; 6][..], &fsb].concat()),
+            ];
+            chunk(b"RIFF", &body.concat())
+        };
+        let probe = build(0);
+        let offset = probe.windows(4).position(|w| w == b"FSB5").unwrap() as u32;
+        let path = make_temp_bank("table", &build(offset));
+        let index = index_bank_file(&path);
+        assert_eq!(index.samples.len(), 3);
+        assert_eq!(index.find("apb"), Some(2));
+        assert_eq!(index.find("Stolen"), Some(0));
+        assert_eq!(index.find("stolen"), None);
+        let one = extract_single_sample_fsb(&index.samples[2]).unwrap();
+        assert!(one.ends_with(&[3; 16]));
+
+        // 다른 뱅크와 합쳐도 번호가 맞는다.
+        let mut all = BankIndex::default();
+        all.extend(index_bank_file(&path));
+        all.extend(index);
+        assert_eq!((all.samples.len(), all.find("brawl 2")), (6, Some(1)));
+        let _ = fs::remove_file(&path);
     }
 }

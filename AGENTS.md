@@ -10,7 +10,7 @@
   - `UNBEATABLE_Data\StreamingAssets\DLC\*.dlc` (`chicago.dlc`, `deluxeedition.dlc` — `UnityBundle::open_assets_only` 스트리밍 오픈으로 `.resS` 대용량 디스크 읽기 생략)
   - `UNBEATABLE_Data\StreamingAssets\BGM.bank` / `Master.bank` (FMOD FSB5 v1 Vorbis 멀티샘플 헤더/이름 테이블 스트리밍 인덱싱)
 - **실측 결과 (`H:\steam\steamapps\common\UNBEATABLE`, 2026-12-20 기준):**
-  - 총 **157곡 / 836개 차트**, FSB5 샘플 **481개** (오디오 매칭 **70곡**, 일반 `audio`/`song`/`music`/`bgm` 스템 오매칭 방지 적용)
+  - 총 **157곡 / 836개 차트**, FSB5 샘플 **508개**(DLC 27개 포함), 오디오 매칭 **155곡** (2026-12-24, 아래 "음원 찾기")
   - 전체 병렬 인덱싱 소요: **418 ms**
 
 ## 2. 아키텍처 및 주요 모듈
@@ -33,7 +33,7 @@ Set-Location "H:\source\repos\unbeatable-bms-viewer-rs"
 npm install
 npm run build
 
-# Rust 단위 + 실게임 실측 테스트 (39 passed) 및 정적 점검
+# Rust 단위 + 실게임 실측 테스트 (45 passed) 및 정적 점검
 Set-Location "H:\source\repos\unbeatable-bms-viewer-rs\src-tauri"
 cargo test --release -- --nocapture
 cargo clippy --all-targets
@@ -49,6 +49,15 @@ npx tauri build --no-bundle
 - **마디 첫머리의 동시 노트(2026-12-22):** 마디 첫 칸에는 앞(-1) 칸이 없어 세 개가 겹치면 하나를 잃었다(채보 1개). 단노트는 `0, +1, -1, +2, -2, +3, -3, +4` 순으로 빈 칸을 찾는다(한 순간에 같은 채널로 최대 5개까지 겹침).
 - **채보 판별(2026-12-22):** 채보인지는 본문 전체에서 `[HitObjects]`를 찾아 판단한다. 141개 채보는 `osu file format` 줄 없이 `//output from TaroNuke's unity editor`로 시작하고 `[HitObjects]`가 1600바이트 뒤에도 있다. **실패했던 방법:** 앞 512바이트만 보던 예전 코드는 59개 채보(Waiting, NO SIGNAL 등)를 경고 없이 빠뜨렸다.
 - **오프셋 한계(2026-12-22):** 에디터가 ±60000ms로 자르므로 여기서 먼저 자르고 경고한다(닷넷판과 같음).
+
+## 음원 찾기 (2026-12-24)
+
+- **게임이 음원을 고르는 방법:** `RhythmTracker`가 FMOD `getSoundInfo(곡 이름)`을 부른다. 곡 이름은 곡 표의 `Song.name`이고(대소문자 가림), 뱅크의 `STBL` 조각에 "이름 해시 → 샘플 번호"가 있다. 해시는 Bob Jenkins lookup3(hashlittle2, 값 `b<<32|c`)이다. `STBL` = u32 1, u32 묶음 번호, u16 개수, u64 해시(오름차순), u16 개수, u24 샘플 번호. `SNDH` = u16 표시, u16 8, 묶음마다 u32 위치·크기.
+- **DLC 음원**은 `.dlc` 번들 안 TextAsset에 뱅크째로 들어 있다(`chicago` 43MB, `deluxeedition` 32MB). 곡 이름은 본편과 겹치지 않는다.
+- **실패했던 방법:** 비트맵의 `AudioFilename`은 대부분 `audio.mp3`이고 `Master.bank`에는 이름이 `audio`인 샘플이 65개다. 이 판은 틀린 음원을 고르지는 않았지만 이름으로 가릴 수 없는 87곡을 "미매칭"으로 두었다. **샘플 이름 비교를 앞세우지 말 것.** 이름 비교는 표에 없는 곡(`beat has a bad day`, `RETUNED`)에만 쓰고, `audio`·`song`·`music`·`bgm`은 이름으로 치지 않는다.
+- **결과:** 157곡 중 155곡. 153곡은 표로, 2곡은 이름으로 찾는다. `Empty Diary ~acoustic ver~`와 `retuned_wip_moped`는 게임에도 음원이 없다. 게임의 `fmodstudio.dll`에 직접 물은 168개 이름과 모두 같고, 닷넷판과 Rust판이 고른 음원도 157곡 모두 같다.
+- 한 제목에 다른 음원이 섞인 곡(Forever Now, Infinity Chase, PRONTO A MOLTO, PROPER RHYTHM)은 채보가 많은 쪽 음원을 꺼내고 나머지가 몇 개인지 경고한다.
+- 코드: `fsb5.rs`의 `BankIndex`·`hash_key`·`read_sound_table`, `scanner.rs`의 `match_audio`. DLC 뱅크는 스캔할 때 목록만 읽고 추출할 때 번들을 다시 연다(`BankSource::Asset`).
 
 ## 노트를 놓는 격자 (2026-12-23)
 
