@@ -191,7 +191,7 @@ export default function App() {
         multiple: false,
         title: "UNBEATABLE 게임 폴더 선택",
       });
-      if (typeof picked === "string") {
+      if (typeof picked === "string" && picked.trim()) {
         setGamePath(picked);
         await runIndex(picked);
       }
@@ -207,7 +207,7 @@ export default function App() {
         multiple: false,
         title: "추출 대상 폴더 선택",
       });
-      if (typeof picked === "string") {
+      if (typeof picked === "string" && picked.trim()) {
         setOutputDir(picked);
       }
     } catch (e) {
@@ -339,6 +339,9 @@ export default function App() {
             className="text-input"
             value={gamePath}
             onChange={(e) => setGamePath(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !loadingIndex) void runIndex();
+            }}
             placeholder="H:\steam\steamapps\common\UNBEATABLE"
           />
           <button className="btn" onClick={browseGameFolder} disabled={loadingIndex}>

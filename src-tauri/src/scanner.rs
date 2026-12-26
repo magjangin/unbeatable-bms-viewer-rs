@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -34,6 +35,13 @@ impl Drop for TempFileGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+fn sibling_temp_path(target: &Path, ext: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut os = OsString::from(target.as_os_str());
+    os.push(format!(".{}.{}.tmp.{}", std::process::id(), seq, ext));
+    PathBuf::from(os)
 }
 
 fn unique_temp_path(ext: &str) -> PathBuf {
@@ -642,6 +650,7 @@ fn export_single_song(
         (out_root.join(base_name), String::new(), "music".to_string())
     };
 
+    let created_dir = !options.flat_layout && !dir.exists();
     if let Err(e) = fs::create_dir_all(&dir) {
         return SongExportResult {
             id: song.id.clone(),
@@ -665,14 +674,20 @@ fn export_single_song(
                         for f in valid_formats {
                             let out_path =
                                 reserve_unique_path(&dir, &music_base, f, flat_used_paths);
-                            match convert_fsb_with_ffmpeg(ff, &temp_guard.0, &out_path, f) {
+                            let temp_out = TempFileGuard(sibling_temp_path(&out_path, f));
+                            match convert_fsb_with_ffmpeg(ff, &temp_guard.0, &temp_out.0, f) {
                                 Ok(()) => {
                                     if options.embed_tags {
-                                        if let Err(e) = embed_audio_tags(&out_path, song) {
+                                        if let Err(e) = embed_audio_tags(&temp_out.0, song) {
                                             warnings.push(format!("태그 삽입 실패 ({f}): {e}"));
                                         }
                                     }
-                                    exported_files.push(out_path.to_string_lossy().to_string());
+                                    match fs::rename(&temp_out.0, &out_path) {
+                                        Ok(()) => {
+                                            exported_files.push(out_path.to_string_lossy().to_string());
+                                        }
+                                        Err(e) => warnings.push(format!("음원 파일 교체 실패 ({f}): {e}")),
+                                    }
                                 }
                                 Err(e) => warnings.push(e),
                             }
@@ -739,6 +754,10 @@ fn export_single_song(
             Ok(()) => exported_files.push(cover_path.to_string_lossy().to_string()),
             Err(e) => warnings.push(format!("커버 저장 실패: {e}")),
         }
+    }
+
+    if exported_files.is_empty() && created_dir {
+        let _ = fs::remove_dir(&dir);
     }
 
     SongExportResult {
