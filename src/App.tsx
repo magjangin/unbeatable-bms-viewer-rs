@@ -12,7 +12,7 @@ import {
   Save,
   Search,
 } from "lucide-react";
-import { fullTitle, SongRow } from "./SongRow";
+import { SongRow } from "./SongRow";
 import type {
   ExtractBatchResult,
   ExtractOptions,
@@ -21,7 +21,7 @@ import type {
 } from "./types";
 
 const AUDIO_FORMATS = ["ogg", "mp3", "wav", "flac"] as const;
-const RESERVED_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3])$/i;
+const RESERVED_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3])$/i;
 
 function sanitizeSaveName(raw: string): string {
   let s = raw.replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, "_").trim().replace(/[. ]+$/, "");
@@ -181,7 +181,8 @@ export default function App() {
     });
   }, [indexData, groupFilter, audioOnly, query]);
 
-  const currentChart = detail?.charts[selectedChartIdx] ?? null;
+  const activeDetail = detail && detail.id === selectedId ? detail : null;
+  const currentChart = activeDetail?.charts[selectedChartIdx] ?? null;
 
   const browseGameFolder = async () => {
     try {
@@ -253,14 +254,14 @@ export default function App() {
   };
 
   const saveCurrentChart = async () => {
-    if (!detail || !currentChart || savingFile) return;
+    if (!activeDetail || !currentChart || savingFile) return;
     const isOsu = activeTab === "osu";
     const ext = isOsu ? "osu" : "bms";
     setSavingFile(true);
     try {
       const picked = await save({
         title: isOsu ? "원본 .osu 저장" : "BMS 파일 저장",
-        defaultPath: `${sanitizeSaveName(`${detail.id}_${currentChart.difficulty}`)}.${ext}`,
+        defaultPath: `${sanitizeSaveName(`${activeDetail.id}_${currentChart.difficulty}`)}.${ext}`,
         filters: [{ name: isOsu ? "osu Beatmap" : "BMS Chart", extensions: [ext] }],
       });
       if (!picked) return;
@@ -449,24 +450,26 @@ export default function App() {
               {indexData.scanWarnings.join("\n")}
             </div>
           )}
-          {detail ? (
+          {activeDetail ? (
             <>
               <div className="detail-header">
                 <div className="cover-box">
-                  {detail.coverDataUrl ? (
-                    <img src={detail.coverDataUrl} alt={detail.title} />
+                  {activeDetail.coverDataUrl ? (
+                    <img src={activeDetail.coverDataUrl} alt={activeDetail.title} />
                   ) : (
                     <span>커버 없음</span>
                   )}
                 </div>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div className="detail-title">
-                    {detail.artist ? `${detail.title} - ${detail.artist}` : detail.title}
+                    {activeDetail.artist
+                      ? `${activeDetail.title} - ${activeDetail.artist}`
+                      : activeDetail.title}
                   </div>
                   <div className="detail-sub">
-                    AudioKey: <code>{detail.audioKey || "-"}</code>
-                    {detail.matchedAudioName
-                      ? ` · FSB5: ${detail.matchedAudioName}`
+                    AudioKey: <code>{activeDetail.audioKey || "-"}</code>
+                    {activeDetail.matchedAudioName
+                      ? ` · FSB5: ${activeDetail.matchedAudioName}`
                       : " · FSB5 미매칭"}
                   </div>
                 </div>
@@ -474,7 +477,7 @@ export default function App() {
                   <button
                     className="btn btn-sky"
                     disabled={exporting || loadingDetail}
-                    onClick={() => void runExport([detail.id])}
+                    onClick={() => void runExport([activeDetail.id])}
                   >
                     <Download size={14} /> 현재 곡 추출
                   </button>
@@ -503,7 +506,7 @@ export default function App() {
                   </button>
                 </div>
 
-                {activeTab !== "extract" && currentChart && (
+                {activeTab !== "extract" && !loadingDetail && currentChart && (
                   <div style={{ display: "flex", gap: 6 }}>
                     <button className="btn" onClick={copyBms} disabled={loadingDetail}>
                       <Copy size={13} /> 복사
@@ -523,7 +526,7 @@ export default function App() {
                 <>
                   <div className="diff-bar">
                     <div className="diff-pills">
-                      {detail.charts.map((c, i) => (
+                      {activeDetail.charts.map((c, i) => (
                         <button
                           key={`${c.name}-${i}`}
                           className={`diff-pill ${i === selectedChartIdx ? "active" : ""}`}
@@ -658,7 +661,7 @@ export default function App() {
                       <button
                         className="btn btn-sky"
                         disabled={exporting || loadingDetail}
-                        onClick={() => void runExport([detail.id])}
+                        onClick={() => void runExport([activeDetail.id])}
                       >
                         <FileCode2 size={14} /> 현재 곡만 추출
                       </button>

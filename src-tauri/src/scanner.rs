@@ -139,7 +139,10 @@ fn is_reserved_device_name(name: &str) -> bool {
         .unwrap_or(name)
         .trim_end()
         .to_ascii_uppercase();
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
         return true;
     }
     match (stem.get(..3), stem.get(3..)) {
@@ -842,7 +845,8 @@ mod tests {
     #[test]
     fn sanitize_handles_reserved_device_names_case_insensitively() {
         for n in [
-            "CON", "prn", "Aux", "nul", "COM1", "com5", "Com9", "LPT1", "lpt3", "LPT9",
+            "CON", "prn", "Aux", "nul", "CONIN$", "conout$", "COM1", "com5", "Com9", "LPT1",
+            "lpt3", "LPT9",
         ] {
             let s = sanitize_file_name(n);
             assert_ne!(s.to_ascii_uppercase(), n.to_ascii_uppercase(), "{n}");
