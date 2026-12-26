@@ -474,6 +474,8 @@ impl UnityBundle {
             file.read_exact(&mut comp_buf)
                 .map_err(|e| format!("번들 데이터 블록 읽기 실패: {e}"))?;
             let decomp = decompress_block(&comp_buf, u_sz, b_comp)?;
+            data.try_reserve(decomp.len())
+                .map_err(|e| format!("번들 데이터 버퍼 확장 실패: {e}"))?;
             data.extend_from_slice(&decomp);
         }
 
@@ -481,13 +483,10 @@ impl UnityBundle {
     }
 
     pub fn entry_bytes(&self, entry: &BundleEntry) -> Option<&[u8]> {
-        let start = entry.offset as usize;
-        let end = start.checked_add(entry.size as usize)?;
-        if end <= self.data.len() {
-            Some(&self.data[start..end])
-        } else {
-            None
-        }
+        let start = usize::try_from(entry.offset).ok()?;
+        let len = usize::try_from(entry.size).ok()?;
+        let end = start.checked_add(len)?;
+        self.data.get(start..end)
     }
 
     /// `.resS` / `.resource`가 아닌 첫 SerializedFile 엔트리 반환
@@ -515,13 +514,10 @@ impl UnityBundle {
                 })
             })?;
         let base = self.entry_bytes(entry)?;
-        let start = offset as usize;
-        let end = start.checked_add(size as usize)?;
-        if end <= base.len() {
-            Some(&base[start..end])
-        } else {
-            None
-        }
+        let start = usize::try_from(offset).ok()?;
+        let len = usize::try_from(size).ok()?;
+        let end = start.checked_add(len)?;
+        base.get(start..end)
     }
 }
 
@@ -712,7 +708,7 @@ impl<'a> SerializedFile<'a> {
                 r.read_u32()? as usize
             };
             let byte_size = r.read_u32()? as usize;
-            let type_id = r.read_i32()? as usize;
+            let type_id = usize::try_from(r.read_i32()?).unwrap_or(usize::MAX);
             let abs_byte_start = data_offset
                 .checked_add(byte_start)
                 .ok_or("오브젝트 시작 오프셋이 오버플로되었습니다.")?;

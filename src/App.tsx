@@ -24,7 +24,8 @@ const AUDIO_FORMATS = ["ogg", "mp3", "wav", "flac"] as const;
 const RESERVED_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3])$/i;
 
 function sanitizeSaveName(raw: string): string {
-  let s = raw.replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, "_").trim().replace(/[. ]+$/, "");
+  let s = raw.replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, "_");
+  s = Array.from(s).slice(0, 120).join("").trim().replace(/[. ]+$/, "");
   if (!s) return "chart";
   const dot = s.indexOf(".");
   const stem = (dot === -1 ? s : s.slice(0, dot)).trimEnd();
@@ -239,7 +240,7 @@ export default function App() {
   };
 
   const copyBms = async () => {
-    if (!currentChart) return;
+    if (!activeDetail || !currentChart || loadingDetail) return;
     const text = activeTab === "osu" ? currentChart.rawOsuText : currentChart.bmsText;
     try {
       await navigator.clipboard.writeText(text);
@@ -254,7 +255,7 @@ export default function App() {
   };
 
   const saveCurrentChart = async () => {
-    if (!activeDetail || !currentChart || savingFile) return;
+    if (!activeDetail || !currentChart || savingFile || loadingDetail) return;
     const isOsu = activeTab === "osu";
     const ext = isOsu ? "osu" : "bms";
     setSavingFile(true);
@@ -276,7 +277,7 @@ export default function App() {
   };
 
   const runExport = async (ids: string[]) => {
-    if (exporting) return;
+    if (exporting || loadingIndex) return;
     if (ids.length === 0) {
       setStatusNote("추출할 곡을 먼저 선택해 주세요.");
       return;
@@ -415,7 +416,7 @@ export default function App() {
               <button
                 className="btn btn-sky"
                 style={{ padding: "3px 8px", fontSize: 11 }}
-                disabled={checkedIds.size === 0 || exporting}
+                disabled={checkedIds.size === 0 || exporting || loadingIndex}
                 onClick={() => void runExport(Array.from(checkedIds))}
               >
                 <Download size={12} /> 선택 추출 ({checkedIds.size})
@@ -479,7 +480,7 @@ export default function App() {
                 <div style={{ display: "flex", gap: 6 }}>
                   <button
                     className="btn btn-sky"
-                    disabled={exporting || loadingDetail}
+                    disabled={exporting || loadingDetail || loadingIndex}
                     onClick={() => void runExport([activeDetail.id])}
                   >
                     <Download size={14} /> 현재 곡 추출
@@ -656,14 +657,14 @@ export default function App() {
                     <div style={{ display: "flex", gap: 8 }}>
                       <button
                         className="btn btn-primary"
-                        disabled={exporting || checkedIds.size === 0}
+                        disabled={exporting || loadingIndex || checkedIds.size === 0}
                         onClick={() => void runExport(Array.from(checkedIds))}
                       >
                         <Download size={14} /> 선택 {checkedIds.size}곡 일괄 추출
                       </button>
                       <button
                         className="btn btn-sky"
-                        disabled={exporting || loadingDetail}
+                        disabled={exporting || loadingDetail || loadingIndex}
                         onClick={() => void runExport([activeDetail.id])}
                       >
                         <FileCode2 size={14} /> 현재 곡만 추출

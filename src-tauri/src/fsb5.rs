@@ -95,28 +95,33 @@ fn read_sound_table<R: Read + Seek>(r: &mut R, len: u64) -> Option<(u64, Vec<(u6
             return None;
         }
         r.seek(SeekFrom::Start(at)).ok()?;
-        let mut data = vec![0u8; size as usize];
+        let mut data = Vec::new();
+        data.try_reserve_exact(size as usize).ok()?;
+        data.resize(size as usize, 0);
         r.read_exact(&mut data).ok()?;
         Some(data)
     };
     let (mut banks, mut table) = (None, None);
     let mut pos = 0u64;
-    while pos + 12 <= len && (banks.is_none() || table.is_none()) {
+    while pos.checked_add(12).is_some_and(|e| e <= len) && (banks.is_none() || table.is_none()) {
         let head = body(r, pos, 12)?;
         let (tag, size, kind) = (&head[..4], read_u32_le(&head, 4)?, &head[8..]);
         if pos == 0 && (tag != b"RIFF" || kind != b"FEV ") {
             return None;
         }
         if tag == b"RIFF" || (tag == b"LIST" && kind == b"PROJ") {
-            pos += 12; // 안쪽 조각을 이어서 본다
+            pos = pos.checked_add(12)?; // 안쪽 조각을 이어서 본다
             continue;
         }
         match tag {
-            b"SNDH" => banks = Some(body(r, pos + 8, size)?),
-            b"STBL" => table = Some(body(r, pos + 8, size)?),
+            b"SNDH" => banks = Some(body(r, pos.checked_add(8)?, size)?),
+            b"STBL" => table = Some(body(r, pos.checked_add(8)?, size)?),
             _ => {}
         }
-        pos += 8 + u64::from(size) + u64::from(size & 1);
+        pos = pos
+            .checked_add(8)?
+            .checked_add(u64::from(size))?
+            .checked_add(u64::from(size & 1))?;
     }
     let (banks, table) = (banks?, table?);
 

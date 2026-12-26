@@ -3,10 +3,10 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lofty::config::WriteOptions;
 use lofty::prelude::*;
@@ -42,6 +42,15 @@ fn sibling_temp_path(target: &Path, ext: &str) -> PathBuf {
     let mut os = OsString::from(target.as_os_str());
     os.push(format!(".{}.{}.tmp.{}", std::process::id(), seq, ext));
     PathBuf::from(os)
+}
+
+const FFMPEG_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// 같은 디렉터리 임시 파일에 먼저 기록한 뒤 원자적으로 교체한다. 실패·패닉 시 임시 파일을 정리한다.
+pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let temp = TempFileGuard(sibling_temp_path(path, "part"));
+    fs::write(&temp.0, bytes).map_err(|e| format!("임시 파일 쓰기 실패: {e}"))?;
+    fs::rename(&temp.0, path).map_err(|e| format!("파일 교체 실패: {e}"))
 }
 
 fn unique_temp_path(ext: &str) -> PathBuf {
@@ -320,10 +329,11 @@ pub fn scan_library(game_root: &Path) -> Result<(Vec<SongEntry>, Vec<FsbSampleRe
     Ok((songs, samples))
 }
 
+/// 게임 폴더 병렬 스캔 결과 (곡 목록, FSB5 샘플 목록, 경고)
+pub type ScanLibraryResult = Result<(Vec<SongEntry>, Vec<FsbSampleRef>, Vec<String>), String>;
+
 /// 게임 폴더 병렬 스캔 + 번들/에셋 파싱 경고 반환
-pub fn scan_library_with_warnings(
-    game_root: &Path,
-) -> Result<(Vec<SongEntry>, Vec<FsbSampleRef>, Vec<String>), String> {
+pub fn scan_library_with_warnings(game_root: &Path) -> ScanLibraryResult {
     if !game_root.is_dir() {
         return Err(format!(
             "게임 폴더를 찾을 수 없습니다: {}",
@@ -558,13 +568,56 @@ fn convert_fsb_with_ffmpeg(
             cmd.args(["-c:a", "libvorbis", "-q:a", "8"]);
         }
     }
-    cmd.arg(output_path);
+    cmd.arg(output_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
 
-    let out = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("FFmpeg 실행 실패: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut err, &mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + FFMPEG_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(format!(
+                        "FFmpeg 변환 시간 초과 ({format}, {}초 초과)",
+                        FFMPEG_TIMEOUT.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(format!("FFmpeg 상태 확인 실패: {e}"));
+            }
+        }
+    };
+
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(format!("FFmpeg 변환 실패 ({format}): {}", stderr.trim()));
     }
     Ok(())
@@ -629,28 +682,32 @@ fn reserve_unique_path(
     }
 }
 
+struct ExportContext<'a> {
+    audio_samples: &'a [FsbSampleRef],
+    out_root: &'a Path,
+    options: &'a ExtractOptions,
+    valid_formats: &'a [String],
+    ffmpeg: Option<&'a Path>,
+    flat_used_paths: Option<&'a Mutex<HashSet<String>>>,
+}
+
 fn export_single_song(
     song: &SongEntry,
-    audio_samples: &[FsbSampleRef],
-    out_root: &Path,
-    options: &ExtractOptions,
-    valid_formats: &[String],
-    ffmpeg: Option<&Path>,
+    ctx: &ExportContext<'_>,
     base_name: String,
-    flat_used_paths: Option<&Mutex<HashSet<String>>>,
 ) -> SongExportResult {
     let mut exported_files = Vec::new();
     let mut warnings = Vec::new();
     let mut bms_count = 0usize;
 
     // base_name: 평탄 레이아웃은 곡 제목, 폴더 레이아웃은 곡 ID (export_batch에서 중복 제거 완료)
-    let (dir, prefix, music_base) = if options.flat_layout {
-        (out_root.to_path_buf(), format!("{base_name}_"), base_name)
+    let (dir, prefix, music_base) = if ctx.options.flat_layout {
+        (ctx.out_root.to_path_buf(), format!("{base_name}_"), base_name)
     } else {
-        (out_root.join(base_name), String::new(), "music".to_string())
+        (ctx.out_root.join(base_name), String::new(), "music".to_string())
     };
 
-    let created_dir = !options.flat_layout && !dir.exists();
+    let created_dir = !ctx.options.flat_layout && !dir.exists();
     if let Err(e) = fs::create_dir_all(&dir) {
         return SongExportResult {
             id: song.id.clone(),
@@ -664,20 +721,20 @@ fn export_single_song(
     }
 
     // 1. 오디오 추출 (FSB5 스트리밍 추출 → FFmpeg 변환)
-    if !valid_formats.is_empty() {
-        if let Some(sample) = song.audio_sample.and_then(|i| audio_samples.get(i)) {
+    if !ctx.valid_formats.is_empty() {
+        if let Some(sample) = song.audio_sample.and_then(|i| ctx.audio_samples.get(i)) {
             warnings.extend(song.audio_note.clone());
-            if let Some(ff) = ffmpeg {
+            if let Some(ff) = ctx.ffmpeg {
                 let temp_guard = TempFileGuard(unique_temp_path("fsb"));
                 match fsb5::write_single_sample_fsb(sample, &temp_guard.0) {
                     Ok(()) => {
-                        for f in valid_formats {
+                        for f in ctx.valid_formats {
                             let out_path =
-                                reserve_unique_path(&dir, &music_base, f, flat_used_paths);
+                                reserve_unique_path(&dir, &music_base, f, ctx.flat_used_paths);
                             let temp_out = TempFileGuard(sibling_temp_path(&out_path, f));
                             match convert_fsb_with_ffmpeg(ff, &temp_guard.0, &temp_out.0, f) {
                                 Ok(()) => {
-                                    if options.embed_tags {
+                                    if ctx.options.embed_tags {
                                         if let Err(e) = embed_audio_tags(&temp_out.0, song) {
                                             warnings.push(format!("태그 삽입 실패 ({f}): {e}"));
                                         }
@@ -717,15 +774,15 @@ fn export_single_song(
             dup += 1;
         }
 
-        if options.include_bms {
+        if ctx.options.include_bms {
             let chart = load_chart(song, slot);
             let bms = bms_exporter::to_bms_report(&chart, Some(&song.title));
             for w in &bms.warnings {
                 warnings.push(format!("차트 '{}': {w}", slot.difficulty));
             }
             let bms = bms.text;
-            let bms_path = reserve_unique_path(&dir, &stem, "bms", flat_used_paths);
-            match fs::write(&bms_path, bms.as_bytes()) {
+            let bms_path = reserve_unique_path(&dir, &stem, "bms", ctx.flat_used_paths);
+            match write_bytes_atomic(&bms_path, bms.as_bytes()) {
                 Ok(()) => {
                     exported_files.push(bms_path.to_string_lossy().to_string());
                     bms_count += 1;
@@ -734,9 +791,9 @@ fn export_single_song(
             }
         }
 
-        if options.include_raw_osu {
-            let osu_path = reserve_unique_path(&dir, &stem, "osu", flat_used_paths);
-            match fs::write(&osu_path, slot.raw_osu_text.as_bytes()) {
+        if ctx.options.include_raw_osu {
+            let osu_path = reserve_unique_path(&dir, &stem, "osu", ctx.flat_used_paths);
+            match write_bytes_atomic(&osu_path, slot.raw_osu_text.as_bytes()) {
                 Ok(()) => exported_files.push(osu_path.to_string_lossy().to_string()),
                 Err(e) => warnings.push(format!("원본 .osu 저장 실패 ({}): {e}", slot.difficulty)),
             }
@@ -744,12 +801,12 @@ fn export_single_song(
     }
 
     // 3. 자켓 저장
-    if let Some(jacket) = song.row.jacket.as_ref().filter(|_| options.include_cover) {
-        let stem = if options.flat_layout { format!("{prefix}cover") } else { "cover".to_string() };
-        let cover_path = reserve_unique_path(&dir, &stem, "png", flat_used_paths);
+    if let Some(jacket) = song.row.jacket.as_ref().filter(|_| ctx.options.include_cover) {
+        let stem = if ctx.options.flat_layout { format!("{prefix}cover") } else { "cover".to_string() };
+        let cover_path = reserve_unique_path(&dir, &stem, "png", ctx.flat_used_paths);
         let saved = jackets::full_png(jacket)
             .and_then(|png| png.ok_or_else(|| "게임 자료에 그림이 없습니다.".to_string()))
-            .and_then(|png| fs::write(&cover_path, png).map_err(|e| e.to_string()));
+            .and_then(|png| write_bytes_atomic(&cover_path, &png));
         match saved {
             Ok(()) => exported_files.push(cover_path.to_string_lossy().to_string()),
             Err(e) => warnings.push(format!("커버 저장 실패: {e}")),
@@ -813,21 +870,19 @@ pub fn export_batch(
         .flat_layout
         .then(|| Mutex::new(HashSet::<String>::new()));
 
+    let ctx = ExportContext {
+        audio_samples,
+        out_root,
+        options,
+        valid_formats: &valid_formats,
+        ffmpeg: ffmpeg.as_deref(),
+        flat_used_paths: flat_used_paths.as_ref(),
+    };
+
     let results: Vec<SongExportResult> = songs
         .par_iter()
         .zip(base_names.into_par_iter())
-        .map(|(song, base)| {
-            export_single_song(
-                song,
-                audio_samples,
-                out_root,
-                options,
-                &valid_formats,
-                ffmpeg.as_deref(),
-                base,
-                flat_used_paths.as_ref(),
-            )
-        })
+        .map(|(song, base)| export_single_song(song, &ctx, base))
         .collect();
 
     let succeeded = results.iter().filter(|r| r.error.is_none()).count();
@@ -878,5 +933,26 @@ mod tests {
         assert_eq!(sanitize_file_name("  trailing. . "), "trailing");
         assert_eq!(sanitize_file_name("..."), "untitled");
         assert_eq!(sanitize_file_name(&"가".repeat(200)).chars().count(), 120);
+    }
+
+    #[test]
+    fn write_bytes_atomic_replaces_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbeatable_atomic_test_{}_{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("chart.bms");
+        write_bytes_atomic(&target, b"first").unwrap();
+        write_bytes_atomic(&target, b"second").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second");
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["chart.bms"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
