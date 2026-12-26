@@ -46,6 +46,8 @@ npx tauri build --no-bundle
 - **단일 실행 파일:** `H:\source\repos\unbeatable-bms-viewer-rs\src-tauri\target\release\unbeatable-bms-viewer-rs.exe` (`11.64 MB` / `12,204,544 bytes`)
 - **식별자 / 제품명:** `com.hwayoungwang.unbeatable-bms-viewer-rs` / `UNBEATABLE BMS Viewer RS`
 
+> **쓰는 실행 파일은 `publish\unbeatable-bms-viewer-rs.exe`에 둔다(Git 제외, 2026-12-26):** `src-tauri\target`은 디스크를 정리할 때 통째로 지워져 EXE까지 두 번 사라졌다. 새로 빌드하면 `target\release`의 EXE를 `publish`로 복사한다.
+
 - **마디 첫머리의 동시 노트(2026-12-22):** 마디 첫 칸에는 앞(-1) 칸이 없어 세 개가 겹치면 하나를 잃었다(채보 1개). 단노트는 `0, +1, -1, +2, -2, +3, -3, +4` 순으로 빈 칸을 찾는다(한 순간에 같은 채널로 최대 5개까지 겹침).
 - **채보 판별(2026-12-22):** 채보인지는 본문 전체에서 `[HitObjects]`를 찾아 판단한다. 141개 채보는 `osu file format` 줄 없이 `//output from TaroNuke's unity editor`로 시작하고 `[HitObjects]`가 1600바이트 뒤에도 있다. **실패했던 방법:** 앞 512바이트만 보던 예전 코드는 59개 채보(Waiting, NO SIGNAL 등)를 경고 없이 빠뜨렸다.
 - **오프셋 한계(2026-12-22):** 에디터가 ±60000ms로 자르므로 여기서 먼저 자르고 경고한다(닷넷판과 같음).
